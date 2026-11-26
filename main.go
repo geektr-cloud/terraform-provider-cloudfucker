@@ -1,7 +1,7 @@
-// terraform-provider-cloudfucker exposes one OpenTofu provider function,
-// provider::cloudfucker::add(a, b), which returns the sum of two numbers. The
-// provider has no HCL configuration, resources, data sources or ephemeral
-// resources.
+// terraform-provider-cloudfucker exposes OpenTofu provider functions that build
+// Cloudflare API token permission groups and resource maps, plus provider
+// functions and data sources for the public Cloudflare IP ranges. It registers
+// no managed resources and never creates or modifies Cloudflare tokens.
 package main
 
 import (
