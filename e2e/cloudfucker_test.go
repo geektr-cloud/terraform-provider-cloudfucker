@@ -3,246 +3,20 @@ package e2e
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 )
 
-const (
-	fakeAPIBasePath = "/client/v4/"
-	fakeAccountID   = "acct-0123456789abcdef"
-	fakeAPIToken    = "fake_cloudfucker_e2e_token_0123456789abcdef"
-	// fakeResponseMarker tags every fake response body so tests can assert the
-	// provider never echoes response bodies into diagnostics or state.
-	fakeResponseMarker = "FAKE_RESPONSE_BODY_MARKER_7f31c9"
-	userCatalogPath    = fakeAPIBasePath + "user/tokens/permission_groups"
-	accountCatalogFmt  = fakeAPIBasePath + "accounts/%s/tokens/permission_groups"
-)
-
-// fakeAPITokenPattern is the official provider's api_token format. The fake
-// token must remain valid so provider schema validation does not mask the e2e
-// behavior under test.
-var fakeAPITokenPattern = regexp.MustCompile(`^[0-9A-Za-z\-_]{40,80}$`)
-
-// fakePermissionGroup mirrors the subset of the Cloudflare catalog response the
-// provider consumes.
-type fakePermissionGroup struct {
-	ID     string   `json:"id"`
-	Name   string   `json:"name"`
-	Scopes []string `json:"scopes"`
-}
-
-// fakeCloudflareAPI serves both permission group catalogs. Every request must
-// carry the expected bearer token; response bodies include a marker that tests
-// assert never appears in CLI output or state.
-type fakeCloudflareAPI struct {
-	token          string
-	accountID      string
-	userCatalog    []fakePermissionGroup
-	accountCatalog []fakePermissionGroup
-
-	mu          sync.Mutex
-	paths       []string
-	authHeaders []string
-	userCalls   int
-	accountCall int
-}
-
-func (f *fakeCloudflareAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	path := r.URL.EscapedPath()
-
-	f.mu.Lock()
-	f.paths = append(f.paths, path)
-	f.authHeaders = append(f.authHeaders, r.Header.Get("Authorization"))
-	f.mu.Unlock()
-
-	w.Header().Set("Content-Type", "application/json")
-
-	if r.Method != http.MethodGet {
-		f.writeError(w, http.StatusMethodNotAllowed)
-		return
-	}
-
-	if r.Header.Get("Authorization") != "Bearer "+f.token {
-		f.writeError(w, http.StatusUnauthorized)
-		return
-	}
-
-	switch path {
-	case userCatalogPath:
-		f.mu.Lock()
-		f.userCalls++
-		f.mu.Unlock()
-
-		f.writeCatalog(w, f.userCatalog)
-	case fmt.Sprintf(accountCatalogFmt, f.accountID):
-		f.mu.Lock()
-		f.accountCall++
-		f.mu.Unlock()
-
-		f.writeCatalog(w, f.accountCatalog)
-	default:
-		f.writeError(w, http.StatusNotFound)
-	}
-}
-
-func (f *fakeCloudflareAPI) writeCatalog(w http.ResponseWriter, groups []fakePermissionGroup) {
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"success": true,
-		"result":  groups,
-		"marker":  fakeResponseMarker,
-	})
-}
-
-func (f *fakeCloudflareAPI) writeError(w http.ResponseWriter, status int) {
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"success": false,
-		"result":  nil,
-		"marker":  fakeResponseMarker,
-	})
-}
-
-func (f *fakeCloudflareAPI) counts() (int, int) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return f.userCalls, f.accountCall
-}
-
-func (f *fakeCloudflareAPI) recorded() ([]string, []string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return slices.Clone(f.paths), slices.Clone(f.authHeaders)
-}
-
-func (f *fakeCloudflareAPI) requireRequests(t *testing.T, wantUser, wantAccount bool) {
-	t.Helper()
-
-	paths, authHeaders := f.recorded()
-
-	expectedUser := userCatalogPath
-	expectedAccount := fmt.Sprintf(accountCatalogFmt, f.accountID)
-
-	var sawUser, sawAccount bool
-
-	for index, path := range paths {
-		switch path {
-		case expectedUser:
-			sawUser = true
-		case expectedAccount:
-			sawAccount = true
-		default:
-			t.Fatalf("unexpected fake Cloudflare API path %q (request %d)", path, index)
-		}
-	}
-
-	if wantUser && !sawUser {
-		t.Fatalf("fake Cloudflare API did not receive a user catalog request; paths = %v", paths)
-	}
-
-	if wantAccount && !sawAccount {
-		t.Fatalf("fake Cloudflare API did not receive an account catalog request; paths = %v", paths)
-	}
-
-	for index, header := range authHeaders {
-		if header != "Bearer "+f.token {
-			t.Fatalf("request %d Authorization = %q, want the configured bearer token", index, header)
-		}
-	}
-}
-
-func userPermissionCatalog() []fakePermissionGroup {
-	return []fakePermissionGroup{
-		{
-			ID:     "pg-dns-read",
-			Name:   "DNS Read",
-			Scopes: []string{"com.cloudflare.api.account.zone"},
-		},
-		{
-			ID:     "pg-zone-settings-read",
-			Name:   "Zone Settings Read",
-			Scopes: []string{"com.cloudflare.api.account.zone"},
-		},
-		{
-			ID:     "pg-zone-scoped",
-			Name:   "Scoped Read",
-			Scopes: []string{"com.cloudflare.api.account.zone"},
-		},
-		{
-			ID:     "pg-account-scoped",
-			Name:   "Scoped Read",
-			Scopes: []string{"com.cloudflare.api.account"},
-		},
-		{
-			ID:     "pg-workers-scripts-read",
-			Name:   "Workers Scripts Read",
-			Scopes: []string{"com.cloudflare.api.account", "com.cloudflare.edge.workers.script"},
-		},
-		{
-			ID:     "pg-r2-bucket-read",
-			Name:   "R2 Bucket Read",
-			Scopes: []string{"com.cloudflare.edge.r2.bucket"},
-		},
-	}
-}
-
-func accountPermissionCatalog() []fakePermissionGroup {
-	return []fakePermissionGroup{
-		{
-			ID:     "apg-account-settings-read",
-			Name:   "Account Settings Read",
-			Scopes: []string{"com.cloudflare.api.account"},
-		},
-		{
-			ID:     "apg-workers-scripts-read",
-			Name:   "Workers Scripts Read",
-			Scopes: []string{"com.cloudflare.api.account", "com.cloudflare.edge.workers.script"},
-		},
-		{
-			ID:     "apg-account-token-read",
-			Name:   "Account Token Read",
-			Scopes: []string{"com.cloudflare.api.account"},
-		},
-	}
-}
-
-func startFakeCloudflareAPI(t *testing.T) (*httptest.Server, *fakeCloudflareAPI) {
-	t.Helper()
-
-	if !fakeAPITokenPattern.MatchString(fakeAPIToken) {
-		t.Fatalf("fake API token does not match the provider's api_token format")
-	}
-
-	fake := &fakeCloudflareAPI{
-		token:          fakeAPIToken,
-		accountID:      fakeAccountID,
-		userCatalog:    userPermissionCatalog(),
-		accountCatalog: accountPermissionCatalog(),
-	}
-
-	server := httptest.NewServer(fake)
-	t.Cleanup(server.Close)
-
-	return server, fake
-}
-
-func fakeBaseURL(server *httptest.Server) string {
-	return server.URL + fakeAPIBasePath
-}
-
-func fakeProviderConfig(server *httptest.Server, body string) string {
-	return fmt.Sprintf(`
+// tofuConfig wraps a configuration body with the provider source used by the
+// dev override. The permission group functions are pure, so no provider
+// configuration or credentials are needed.
+func tofuConfig(body string) string {
+	return `
 terraform {
   required_providers {
     cloudfucker = {
@@ -250,38 +24,100 @@ terraform {
     }
   }
 }
-
-provider "cloudfucker" {
-  base_url  = %q
-  api_token = %q
-}
-%s
-`, fakeBaseURL(server), fakeAPIToken, body)
+` + body
 }
 
-// fakeTofuEnv additionally exposes the same fake endpoint and token through the
-// documented environment variables. OpenTofu validates provider functions
-// before Configure runs; the provider then lazily initializes from the
-// environment, so validate stays hermetic instead of reaching the real API.
-func fakeTofuEnv(t *testing.T, cliConfig string, server *httptest.Server) []string {
-	t.Helper()
+// permissionCatalogHCL is an official-like permission group catalog. The
+// function reads only result; name, scope and max_items mirror the data source
+// object and must be ignored. Result entries carry the full official shape,
+// including category and is_selectable.
+const permissionCatalogHCL = `
+locals {
+  catalog = {
+    name      = "e2e permission groups"
+    scope     = "com.cloudflare.api.account.zone"
+    max_items = 1000
 
-	return append(
-		tofuEnv(t, cliConfig),
-		"CLOUDFLARE_BASE_URL="+fakeBaseURL(server),
-		"CLOUDFLARE_API_TOKEN="+fakeAPIToken,
-	)
+    result = [
+      {
+        id            = "pg-dns-read"
+        name          = "DNS Read"
+        scopes        = ["com.cloudflare.api.account.zone"]
+        category      = "dns_and_zones"
+        is_selectable = true
+      },
+      {
+        id            = "pg-zone-settings-read"
+        name          = "Zone Settings Read"
+        scopes        = ["com.cloudflare.api.account.zone"]
+        category      = "dns_and_zones"
+        is_selectable = true
+      },
+      {
+        id            = "pg-workers-scripts-read"
+        name          = "Workers Scripts Read"
+        scopes        = ["com.cloudflare.api.account", "com.cloudflare.edge.workers.script"]
+        category      = "developer_platform"
+        is_selectable = true
+      },
+      {
+        id            = "pg-account-settings-read"
+        name          = "Account Settings Read"
+        scopes        = ["com.cloudflare.api.account"]
+        category      = "account_and_billing"
+        is_selectable = true
+      },
+      {
+        id            = "pg-r2-bucket-read"
+        name          = "R2 Bucket Read"
+        scopes        = ["com.cloudflare.edge.r2.bucket"]
+        category      = "developer_platform"
+        is_selectable = false
+      },
+      {
+        id            = "pg-zone-scoped-read"
+        name          = "Scoped Read"
+        scopes        = ["com.cloudflare.api.account.zone"]
+        category      = "dns_and_zones"
+        is_selectable = true
+      },
+      {
+        id            = "pg-account-scoped-read"
+        name          = "Scoped Read"
+        scopes        = ["com.cloudflare.api.account"]
+        category      = "account_and_billing"
+        is_selectable = true
+      },
+    ]
+  }
 }
+`
 
-func requireNoFakeLeak(t *testing.T, label, text string) {
-	t.Helper()
-
-	for _, secret := range []string{fakeAPIToken, fakeResponseMarker} {
-		if strings.Contains(text, secret) {
-			t.Fatalf("%s leaked fake API data %q:\n%s", label, secret, text)
-		}
-	}
+// permissionCatalogJSON is a JSON permission catalog. jsondecode produces
+// tuples for the arrays, so this exercises the same collection compatibility
+// through a real OpenTofu evaluation.
+const permissionCatalogJSON = `{
+  "name": "e2e json permission groups",
+  "scope": "com.cloudflare.api.account.zone",
+  "max_items": 1000,
+  "result": [
+    {
+      "id": "pg-json-dns-read",
+      "name": "JSON DNS Read",
+      "scopes": ["com.cloudflare.api.account.zone"],
+      "category": "dns_and_zones",
+      "is_selectable": true
+    },
+    {
+      "id": "pg-json-workers-read",
+      "name": "JSON Workers Read",
+      "scopes": ["com.cloudflare.api.account"],
+      "category": "developer_platform",
+      "is_selectable": true
+    }
+  ]
 }
+`
 
 func runSuccess(t *testing.T, tofu, dir string, env []string, args ...string) tofuResult {
 	t.Helper()
@@ -315,7 +151,6 @@ func readTofuOutputs(t *testing.T, tofu, dir string, env []string) tofuOutputs {
 	t.Helper()
 
 	result := runSuccess(t, tofu, dir, env, "output", "-json", "-no-color")
-	requireNoFakeLeak(t, "tofu output", result.output())
 
 	var envelope map[string]struct {
 		Value json.RawMessage `json:"value"`
@@ -373,21 +208,36 @@ func requireEncodedMapOutput(t *testing.T, outputs tofuOutputs, name string, wan
 	}
 }
 
+// requirePermissionGroupObjectsOutput verifies both the ordered IDs and the
+// exact returned object shape: each element is an object with only an id.
 func requirePermissionGroupObjectsOutput(t *testing.T, outputs tofuOutputs, name string, wantIDs []string) {
 	t.Helper()
 
-	var got []struct {
-		ID string `json:"id"`
-	}
+	var got []map[string]json.RawMessage
 	decodeOutput(t, outputs, name, &got)
 
-	ids := make([]string, len(got))
-	for index, group := range got {
-		ids[index] = group.ID
+	if len(got) != len(wantIDs) {
+		t.Fatalf("output %q has %d objects, want %d", name, len(got), len(wantIDs))
 	}
 
-	if !slices.Equal(ids, wantIDs) {
-		t.Fatalf("output %q ids = %v, want %v", name, ids, wantIDs)
+	for index, group := range got {
+		if len(group) != 1 {
+			t.Fatalf("output %q object %d has attributes %v, want only id", name, index, slices.Collect(maps.Keys(group)))
+		}
+
+		rawID, ok := group["id"]
+		if !ok {
+			t.Fatalf("output %q object %d has no id attribute", name, index)
+		}
+
+		var id string
+		if err := json.Unmarshal(rawID, &id); err != nil {
+			t.Fatalf("output %q object %d id is not a string: %v", name, index, err)
+		}
+
+		if id != wantIDs[index] {
+			t.Fatalf("output %q object %d id = %q, want %q", name, index, id, wantIDs[index])
+		}
 	}
 }
 
@@ -402,48 +252,36 @@ func readTestFile(t *testing.T, path string) string {
 	return string(data)
 }
 
-// TestCloudfuckerFunctionsEndToEnd drives permission group resolution and
-// resource map construction through a real OpenTofu CLI against a hermetic fake
-// Cloudflare API. It covers validate, plan, apply, output, persisted state and a
-// second apply with no changes.
+// TestCloudfuckerFunctionsEndToEnd drives the pure permission group resolver
+// and resource map helpers through a real OpenTofu CLI. It covers HCL literal
+// tuples and a jsondecode(file(...)) catalog, multiple scopes, multi-valued
+// scopes, deterministic scope ordering, request name ordering, the returned
+// object shape, jsonencode, validate, plan, apply, output, persisted state and
+// a second apply with no changes.
 func TestCloudfuckerFunctionsEndToEnd(t *testing.T) {
 	tofu := requireTofu(t)
 	binDir := buildProvider(t)
 
-	server, fake := startFakeCloudflareAPI(t)
-
 	work := t.TempDir()
 	cliConfig := writeFile(t, work, "dev.tfrc", devOverridesConfig(t, binDir))
 
-	writeFile(t, work, "main.tf", fakeProviderConfig(server, `
+	writeFile(t, work, "permission_catalog.json", permissionCatalogJSON)
+
+	writeFile(t, work, "main.tf", tofuConfig(permissionCatalogHCL+`
 locals {
-  zone_groups = provider::cloudfucker::permission_groups(
-    "com.cloudflare.api.account.zone",
-    ["DNS Read", "Zone Settings Read"],
-  )
+  requested = provider::cloudfucker::permission_groups(local.catalog, {
+    "com.cloudflare.api.account"          = ["Account Settings Read", "Workers Scripts Read", "Scoped Read"]
+    "com.cloudflare.api.account.zone"     = ["Zone Settings Read", "DNS Read"]
+    "com.cloudflare.edge.r2.bucket"       = ["R2 Bucket Read"]
+    "com.cloudflare.edge.workers.script"  = ["Workers Scripts Read"]
+  })
 
-  scoped_zone_groups = provider::cloudfucker::permission_groups(
-    "com.cloudflare.api.account.zone",
-    ["Scoped Read"],
-  )
+  json_catalog = jsondecode(file("${path.module}/permission_catalog.json"))
 
-  edge_r2_groups = provider::cloudfucker::permission_groups(
-    "com.cloudflare.edge.r2.bucket",
-    ["R2 Bucket Read"],
-  )
-
-  edge_workers_groups = provider::cloudfucker::permission_groups(
-    "com.cloudflare.edge.workers.script",
-    ["Workers Scripts Read"],
-  )
-
-  account_groups = provider::cloudfucker::account_permission_groups(
-    "acct-0123456789abcdef",
-    "com.cloudflare.api.account",
-    ["Account Settings Read", "Workers Scripts Read"],
-  )
-
-  combined_groups = concat(local.zone_groups, local.edge_r2_groups)
+  requested_from_json = provider::cloudfucker::permission_groups(local.json_catalog, {
+    "com.cloudflare.api.account"      = ["JSON Workers Read"]
+    "com.cloudflare.api.account.zone" = ["JSON DNS Read"]
+  })
 
   wildcard_resources = provider::cloudfucker::resources([
     "com.cloudflare.api.account.0123456789abcdef",
@@ -452,44 +290,30 @@ locals {
   ])
 
   custom_resources = provider::cloudfucker::resources_with_values({
-    "com.cloudflare.api.account.0123456789abcdef"        = "read"
-    "com.cloudflare.edge.r2.bucket.0123456789abcdef"     = "write"
+    "com.cloudflare.api.account.0123456789abcdef"    = "read"
+    "com.cloudflare.edge.r2.bucket.0123456789abcdef" = "write"
   })
 }
 
 resource "terraform_data" "results" {
   input = {
-    zone_group_ids     = [for group in local.zone_groups : group.id]
-    account_group_ids  = [for group in local.account_groups : group.id]
-    combined_group_ids = [for group in local.combined_groups : group.id]
-    permission_groups  = local.zone_groups
-    wildcard_resources = jsonencode(local.wildcard_resources)
-    custom_resources   = jsonencode(local.custom_resources)
+    permission_group_ids = [for group in local.requested : group.id]
+    permission_groups    = local.requested
+    wildcard_resources   = jsonencode(local.wildcard_resources)
+    custom_resources     = jsonencode(local.custom_resources)
   }
 }
 
-output "zone_group_ids" {
-  value = [for group in local.zone_groups : group.id]
-}
-
-output "scoped_zone_group_ids" {
-  value = [for group in local.scoped_zone_groups : group.id]
-}
-
-output "edge_workers_group_ids" {
-  value = [for group in local.edge_workers_groups : group.id]
-}
-
-output "account_group_ids" {
-  value = [for group in local.account_groups : group.id]
-}
-
-output "combined_group_ids" {
-  value = [for group in local.combined_groups : group.id]
+output "permission_group_ids" {
+  value = [for group in local.requested : group.id]
 }
 
 output "permission_group_objects" {
-  value = local.zone_groups
+  value = local.requested
+}
+
+output "json_catalog_ids" {
+  value = [for group in local.requested_from_json : group.id]
 }
 
 output "wildcard_resources_json" {
@@ -501,32 +325,39 @@ output "custom_resources_json" {
 }
 `))
 
-	env := fakeTofuEnv(t, cliConfig, server)
+	env := tofuEnv(t, cliConfig)
 
 	validate := runTofu(t, tofu, work, env, "validate", "-no-color")
 	validate.requireSuccess(t, "validate")
-	requireNoFakeLeak(t, "validate output", validate.output())
 
-	plan := runSuccess(t, tofu, work, env, "plan", "-no-color", "-input=false", "-out=plan.bin")
-	requireNoFakeLeak(t, "plan output", plan.output())
-
-	apply := runSuccess(t, tofu, work, env, "apply", "-no-color", "-input=false", "-auto-approve", "plan.bin")
-	requireNoFakeLeak(t, "apply output", apply.output())
+	runSuccess(t, tofu, work, env, "plan", "-no-color", "-input=false", "-out=plan.bin")
+	runSuccess(t, tofu, work, env, "apply", "-no-color", "-input=false", "-auto-approve", "plan.bin")
 
 	outputs := readTofuOutputs(t, tofu, work, env)
 
-	requireStringListOutput(t, outputs, "zone_group_ids", []string{"pg-dns-read", "pg-zone-settings-read"})
-	requireStringListOutput(t, outputs, "scoped_zone_group_ids", []string{"pg-zone-scoped"})
-	requireStringListOutput(t, outputs, "edge_workers_group_ids", []string{"pg-workers-scripts-read"})
-	requireStringListOutput(t, outputs, "account_group_ids", []string{"apg-account-settings-read", "apg-workers-scripts-read"})
-	requireStringListOutput(t, outputs, "combined_group_ids", []string{
-		"pg-dns-read",
+	wantIDs := []string{
+		// com.cloudflare.api.account: names keep request order.
+		"pg-account-settings-read",
+		"pg-workers-scripts-read",
+		"pg-account-scoped-read",
+		// com.cloudflare.api.account.zone: sorted after com.cloudflare.api.account.
 		"pg-zone-settings-read",
+		"pg-dns-read",
+		// com.cloudflare.edge.r2.bucket.
 		"pg-r2-bucket-read",
-	})
-	requirePermissionGroupObjectsOutput(t, outputs, "permission_group_objects", []string{
-		"pg-dns-read",
-		"pg-zone-settings-read",
+		// com.cloudflare.edge.workers.script: the multi-scope entry is also
+		// selectable through its edge scope.
+		"pg-workers-scripts-read",
+	}
+
+	requireStringListOutput(t, outputs, "permission_group_ids", wantIDs)
+	requirePermissionGroupObjectsOutput(t, outputs, "permission_group_objects", wantIDs)
+
+	// jsondecode yields tuples for both result and scopes; the function must
+	// resolve them through a real OpenTofu evaluation.
+	requireStringListOutput(t, outputs, "json_catalog_ids", []string{
+		"pg-json-workers-read",
+		"pg-json-dns-read",
 	})
 
 	requireEncodedMapOutput(t, outputs, "wildcard_resources_json", map[string]string{
@@ -542,27 +373,19 @@ output "custom_resources_json" {
 
 	state := readTestFile(t, filepath.Join(work, "terraform.tfstate"))
 	for _, want := range []string{
-		"zone_group_ids",
-		"account_group_ids",
-		"combined_group_ids",
+		"permission_group_ids",
 		"permission_group_objects",
+		"json_catalog_ids",
 		"wildcard_resources_json",
-		"pg-dns-read",
-		"apg-account-settings-read",
+		"custom_resources_json",
+		"pg-account-settings-read",
+		"pg-zone-settings-read",
+		"pg-r2-bucket-read",
+		"com.cloudflare.api.account.0123456789abcdef",
 	} {
 		if !strings.Contains(state, want) {
 			t.Fatalf("state does not record %q:\n%s", want, state)
 		}
-	}
-
-	requireNoFakeLeak(t, "state", state)
-
-	firstUserCalls, firstAccountCalls := fake.counts()
-	if firstUserCalls < 1 || firstAccountCalls < 1 {
-		t.Fatalf(
-			"catalog requests after first apply = user %d, account %d; want at least one of each",
-			firstUserCalls, firstAccountCalls,
-		)
 	}
 
 	secondPlan := runTofu(t, tofu, work, env, "plan", "-no-color", "-input=false", "-detailed-exitcode")
@@ -573,84 +396,61 @@ output "custom_resources_json" {
 		)
 	}
 
-	secondUserCalls, secondAccountCalls := fake.counts()
-
-	// The configuration makes four user catalog calls and one account catalog
-	// call. A provider process that reuses its cache adds at most one request
-	// per catalog, while OpenTofu may start more than one provider process.
-	// Strict singleflight is covered by unit tests, so only rule out a fetch
-	// per function call here. The account catalog is called once per process,
-	// so its growth estimates the number of provider processes.
-	userDelta := secondUserCalls - firstUserCalls
-	accountDelta := secondAccountCalls - firstAccountCalls
-	t.Logf("catalog requests after first apply: user=%d account=%d", firstUserCalls, firstAccountCalls)
-	t.Logf("second plan request deltas: user=%d account=%d", userDelta, accountDelta)
-
-	if userDelta < 0 || accountDelta < 0 || accountDelta == 0 || userDelta >= 4*accountDelta {
-		t.Fatalf(
-			"second plan catalog requests = user %d -> %d, account %d -> %d; want cached user catalog reuse",
-			firstUserCalls, secondUserCalls, firstAccountCalls, secondAccountCalls,
-		)
-	}
-
 	secondApply := runSuccess(t, tofu, work, env, "apply", "-no-color", "-input=false", "-auto-approve")
-	requireNoFakeLeak(t, "second apply output", secondApply.output())
-
 	if !strings.Contains(secondApply.output(), "No changes") {
 		t.Fatalf("second apply reported changes:\n%s", secondApply.output())
 	}
-
-	finalUserCalls, finalAccountCalls := fake.counts()
-
-	userDelta = finalUserCalls - secondUserCalls
-	accountDelta = finalAccountCalls - secondAccountCalls
-	t.Logf("second apply request deltas: user=%d account=%d", userDelta, accountDelta)
-
-	if userDelta < 0 || accountDelta < 0 || accountDelta == 0 || userDelta >= 4*accountDelta {
-		t.Fatalf(
-			"second apply catalog requests = user %d -> %d, account %d -> %d; want cached user catalog reuse",
-			secondUserCalls, finalUserCalls, secondAccountCalls, finalAccountCalls,
-		)
-	}
-
-	fake.requireRequests(t, true, true)
 }
 
-// TestCloudfuckerPermissionGroupsCLIErrors exercises user-facing failure paths
-// and verifies that neither the fake token nor the fake response body leaks into
-// CLI output.
+// TestCloudfuckerPermissionGroupsCLIErrors exercises user-facing failure paths.
+// The catalog is supplied as HCL, so every failure is a deterministic local
+// function error.
 func TestCloudfuckerPermissionGroupsCLIErrors(t *testing.T) {
 	tests := []struct {
 		name          string
 		body          string
 		wantErrorText []string
-		expectRequest bool
 	}{
 		{
 			name: "missing name",
-			body: `
+			body: permissionCatalogHCL + `
 output "result" {
-  value = provider::cloudfucker::permission_groups(
-    "com.cloudflare.api.account.zone",
-    ["Missing Permission Read"],
-  )
+  value = provider::cloudfucker::permission_groups(local.catalog, {
+    "com.cloudflare.api.account.zone" = ["Missing Permission Read"]
+  })
 }
 `,
 			wantErrorText: []string{"Missing Permission Read", "not found"},
-			expectRequest: true,
 		},
 		{
 			name: "duplicate names",
-			body: `
+			body: permissionCatalogHCL + `
 output "result" {
-  value = provider::cloudfucker::permission_groups(
-    "com.cloudflare.api.account.zone",
-    ["DNS Read", "DNS Read"],
-  )
+  value = provider::cloudfucker::permission_groups(local.catalog, {
+    "com.cloudflare.api.account.zone" = ["DNS Read", "DNS Read"]
+  })
 }
 `,
 			wantErrorText: []string{"duplicate", "DNS Read"},
-			expectRequest: false,
+		},
+		{
+			name: "catalog missing result",
+			body: `
+locals {
+  catalog = {
+    name      = "catalog without result"
+    scope     = "com.cloudflare.api.account.zone"
+    max_items = 1000
+  }
+}
+
+output "result" {
+  value = provider::cloudfucker::permission_groups(local.catalog, {
+    "com.cloudflare.api.account.zone" = ["DNS Read"]
+  })
+}
+`,
+			wantErrorText: []string{"catalog", "result"},
 		},
 	}
 
@@ -659,15 +459,11 @@ output "result" {
 			tofu := requireTofu(t)
 			binDir := buildProvider(t)
 
-			server, fake := startFakeCloudflareAPI(t)
-
 			work := t.TempDir()
 			cliConfig := writeFile(t, work, "dev.tfrc", devOverridesConfig(t, binDir))
-			writeFile(t, work, "main.tf", fakeProviderConfig(server, test.body))
+			writeFile(t, work, "main.tf", tofuConfig(test.body))
 
-			beforeUserCalls, beforeAccountCalls := fake.counts()
-
-			env := fakeTofuEnv(t, cliConfig, server)
+			env := tofuEnv(t, cliConfig)
 
 			plan := runTofu(t, tofu, work, env, "plan", "-no-color", "-input=false")
 			if plan.err == nil {
@@ -675,30 +471,163 @@ output "result" {
 			}
 
 			output := plan.output()
-			requireNoFakeLeak(t, "failed plan output", output)
-
 			for _, want := range test.wantErrorText {
 				if !strings.Contains(output, want) {
 					t.Fatalf("failed plan output does not contain %q:\n%s", want, output)
 				}
 			}
-
-			afterUserCalls, afterAccountCalls := fake.counts()
-
-			if test.expectRequest {
-				if afterUserCalls <= beforeUserCalls {
-					t.Fatalf("missing-name failure made no user catalog request (before %d, after %d)", beforeUserCalls, afterUserCalls)
-				}
-			} else {
-				if afterUserCalls != beforeUserCalls || afterAccountCalls != beforeAccountCalls {
-					t.Fatalf(
-						"duplicate-name failure made an API request: user %d->%d, account %d->%d",
-						beforeUserCalls, afterUserCalls, beforeAccountCalls, afterAccountCalls,
-					)
-				}
-			}
-
-			fake.requireRequests(t, test.expectRequest, false)
 		})
 	}
+}
+
+// TestCloudfuckerNullArguments verifies that OpenTofu rejects null arguments
+// as ordinary invalid function arguments. The provider must not be blamed, and
+// a dynamic null must not silently produce a null result.
+func TestCloudfuckerNullArguments(t *testing.T) {
+	const minimalCatalog = `
+locals {
+  catalog = {
+    result = [
+      {
+        id     = "pg-account-settings-read"
+        name   = "Account Settings Read"
+        scopes = ["com.cloudflare.api.account"]
+      },
+    ]
+  }
+}
+`
+
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "permission_groups null catalog",
+			body: `
+locals {
+  catalog = null
+}
+
+output "result" {
+  value = provider::cloudfucker::permission_groups(local.catalog, {
+    "com.cloudflare.api.account" = ["Account Settings Read"]
+  })
+}
+`,
+		},
+		{
+			name: "permission_groups dynamic null catalog",
+			body: `
+locals {
+  catalog = jsondecode("null")
+}
+
+output "result" {
+  value = provider::cloudfucker::permission_groups(local.catalog, {
+    "com.cloudflare.api.account" = ["Account Settings Read"]
+  })
+}
+`,
+		},
+		{
+			name: "permission_groups null requests",
+			body: minimalCatalog + `
+output "result" {
+  value = provider::cloudfucker::permission_groups(local.catalog, null)
+}
+`,
+		},
+		{
+			name: "resources null keys",
+			body: `
+output "result" {
+  value = provider::cloudfucker::resources(null)
+}
+`,
+		},
+		{
+			name: "resources dynamic null keys",
+			body: `
+output "result" {
+  value = provider::cloudfucker::resources(jsondecode("null"))
+}
+`,
+		},
+		{
+			name: "resources_with_values null values",
+			body: `
+output "result" {
+  value = provider::cloudfucker::resources_with_values(null)
+}
+`,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tofu := requireTofu(t)
+			binDir := buildProvider(t)
+
+			work := t.TempDir()
+			cliConfig := writeFile(t, work, "dev.tfrc", devOverridesConfig(t, binDir))
+			writeFile(t, work, "main.tf", tofuConfig(test.body))
+
+			env := tofuEnv(t, cliConfig)
+
+			plan := runTofu(t, tofu, work, env, "plan", "-no-color", "-input=false")
+			if plan.err == nil {
+				t.Fatalf("tofu plan unexpectedly succeeded with a null argument:\n%s", plan.output())
+			}
+
+			output := plan.output()
+			if !strings.Contains(output, "Invalid function argument") {
+				t.Fatalf("plan output does not report an invalid function argument:\n%s", output)
+			}
+
+			for _, forbidden := range []string{"provider developer", "Please report", "please report"} {
+				if strings.Contains(output, forbidden) {
+					t.Fatalf("plan output blames the provider (%q):\n%s", forbidden, output)
+				}
+			}
+		})
+	}
+}
+
+// TestCloudfuckerPermissionGroupsUnknownCatalogValidate verifies that an unknown
+// catalog result flows through validate as an unknown result instead of a
+// decoding failure. terraform_data supplies the unknown value without requiring
+// an external provider or network access.
+func TestCloudfuckerPermissionGroupsUnknownCatalogValidate(t *testing.T) {
+	tofu := requireTofu(t)
+	binDir := buildProvider(t)
+
+	work := t.TempDir()
+	cliConfig := writeFile(t, work, "dev.tfrc", devOverridesConfig(t, binDir))
+
+	writeFile(t, work, "main.tf", tofuConfig(`
+resource "terraform_data" "catalog_source" {
+  input = []
+}
+
+locals {
+  catalog = {
+    name      = "pending catalog"
+    scope     = "com.cloudflare.api.account"
+    max_items = 1000
+    result    = terraform_data.catalog_source.output
+  }
+}
+
+output "result" {
+  value = provider::cloudfucker::permission_groups(local.catalog, {
+    "com.cloudflare.api.account" = ["Account Settings Read"]
+  })
+}
+`))
+
+	env := tofuEnv(t, cliConfig)
+
+	validate := runTofu(t, tofu, work, env, "validate", "-no-color")
+	validate.requireSuccess(t, "validate")
 }

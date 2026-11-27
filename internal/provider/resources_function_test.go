@@ -105,6 +105,10 @@ func requireResourcesArgumentError(t *testing.T, resp *function.RunResponse, wan
 		t.Fatalf("error has no argument index: %q", resp.Error.Text)
 	}
 
+	if strings.Contains(resp.Error.Text, "basetypes") {
+		t.Fatalf("error exposes a basetypes type: %q", resp.Error.Text)
+	}
+
 	if *resp.Error.FunctionArgument != wantArgument {
 		t.Fatalf("error argument = %d, want %d (error: %q)", *resp.Error.FunctionArgument, wantArgument, resp.Error.Text)
 	}
@@ -205,10 +209,11 @@ func TestResourcesFunctionsDefinition(t *testing.T) {
 				t.Fatalf("parameter name = %q, want %q", parameter.GetName(), tc.parameterName)
 			}
 
-			// The functions accept null and unknown values so Run can report a
-			// precise argument-indexed error instead of relying on conversion.
-			if !parameter.GetAllowNullValue() {
-				t.Fatalf("parameter %q does not allow null values, want custom null diagnostics", tc.parameterName)
+			// Null is rejected by OpenTofu as an invalid function argument.
+			// Unknown values stay enabled so Run can report a precise
+			// argument-indexed error instead of relying on conversion.
+			if parameter.GetAllowNullValue() {
+				t.Fatalf("parameter %q allows null values, want OpenTofu invalid-argument handling", tc.parameterName)
 			}
 
 			if !parameter.GetAllowUnknownValues() {
@@ -397,25 +402,25 @@ func TestResourcesFunctionsRejectNullAndUnknownArguments(t *testing.T) {
 			name:     "resources null keys",
 			argument: types.ListNull(types.StringType),
 			run:      runResources,
-			want:     "Argument keys is required and must not be null.",
+			want:     "Argument keys is required and must not be null",
 		},
 		{
 			name:     "resources unknown keys",
 			argument: types.ListUnknown(types.StringType),
 			run:      runResources,
-			want:     "Argument keys must be known before provider::cloudfucker::resources runs.",
+			want:     "Argument keys must be known before provider::cloudfucker::resources runs",
 		},
 		{
 			name:     "resources_with_values null values",
 			argument: types.MapNull(types.StringType),
 			run:      runResourcesWithValues,
-			want:     "Argument values is required and must not be null.",
+			want:     "Argument values is required and must not be null",
 		},
 		{
 			name:     "resources_with_values unknown values",
 			argument: types.MapUnknown(types.StringType),
 			run:      runResourcesWithValues,
-			want:     "Argument values must be known before provider::cloudfucker::resources_with_values runs.",
+			want:     "Argument values must be known before provider::cloudfucker::resources_with_values runs",
 		},
 	}
 

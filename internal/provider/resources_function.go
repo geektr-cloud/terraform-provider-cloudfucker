@@ -51,9 +51,11 @@ func (f *resourcesFunction) Definition(_ context.Context, _ function.DefinitionR
 				Name:        "keys",
 				ElementType: types.StringType,
 				Description: "Complete Cloudflare resource keys.",
-				// The function validates null, unknown and malformed values
-				// itself so every failure carries an argument index.
-				AllowNullValue:     true,
+				// Null is rejected by OpenTofu as an invalid function
+				// argument. Unknown and malformed values are validated by Run
+				// so every failure carries an argument index. Run keeps its
+				// null defense for direct calls.
+				AllowNullValue:     false,
 				AllowUnknownValues: true,
 			},
 		},
@@ -73,13 +75,13 @@ func (f *resourcesFunction) Run(ctx context.Context, req function.RunRequest, re
 	}
 
 	if keys.IsNull() {
-		resp.Error = function.NewArgumentFuncError(0, "Argument keys is required and must not be null.")
+		resp.Error = function.NewArgumentFuncError(0, "Argument keys is required and must not be null")
 
 		return
 	}
 
 	if keys.IsUnknown() {
-		resp.Error = function.NewArgumentFuncError(0, "Argument keys must be known before provider::cloudfucker::resources runs.")
+		resp.Error = function.NewArgumentFuncError(0, "Argument keys must be known before provider::cloudfucker::resources runs")
 
 		return
 	}
@@ -92,7 +94,9 @@ func (f *resourcesFunction) Run(ctx context.Context, req function.RunRequest, re
 		value, ok := element.(types.String)
 		if !ok {
 			resp.Error = function.NewArgumentFuncError(0, fmt.Sprintf(
-				"Argument keys element %d has unexpected value type %T; expected string.", index, element,
+				"Argument keys element %d has unexpected value type %s; expected string",
+				index,
+				attributeValueTypeName(element),
 			))
 
 			return
@@ -100,7 +104,7 @@ func (f *resourcesFunction) Run(ctx context.Context, req function.RunRequest, re
 
 		if value.IsNull() {
 			resp.Error = function.NewArgumentFuncError(0, fmt.Sprintf(
-				"Argument keys element %d must not be null.", index,
+				"Argument keys element %d must not be null", index,
 			))
 
 			return
@@ -108,7 +112,7 @@ func (f *resourcesFunction) Run(ctx context.Context, req function.RunRequest, re
 
 		if value.IsUnknown() {
 			resp.Error = function.NewArgumentFuncError(0, fmt.Sprintf(
-				"Argument keys element %d must be known before provider::cloudfucker::resources runs.", index,
+				"Argument keys element %d must be known before provider::cloudfucker::resources runs", index,
 			))
 
 			return
@@ -117,7 +121,7 @@ func (f *resourcesFunction) Run(ctx context.Context, req function.RunRequest, re
 		key := value.ValueString()
 		if err := validateResourceMapKey(key); err != nil {
 			resp.Error = function.NewArgumentFuncError(0, fmt.Sprintf(
-				"Argument keys element %d %q %s.", index, key, err,
+				"Argument keys element %d %q %s", index, key, err,
 			))
 
 			return
@@ -125,7 +129,7 @@ func (f *resourcesFunction) Run(ctx context.Context, req function.RunRequest, re
 
 		if _, duplicate := seen[key]; duplicate {
 			resp.Error = function.NewArgumentFuncError(0, fmt.Sprintf(
-				"Argument keys element %d duplicates resource key %q.", index, key,
+				"Argument keys element %d duplicates resource key %q", index, key,
 			))
 
 			return
@@ -181,9 +185,11 @@ func (f *resourcesWithValuesFunction) Definition(_ context.Context, _ function.D
 				Name:        "values",
 				ElementType: types.StringType,
 				Description: "Complete Cloudflare resource keys mapped to non-empty resource values.",
-				// The function validates null, unknown and malformed values
-				// itself so every failure carries an argument index.
-				AllowNullValue:     true,
+				// Null is rejected by OpenTofu as an invalid function
+				// argument. Unknown and malformed values are validated by Run
+				// so every failure carries an argument index. Run keeps its
+				// null defense for direct calls.
+				AllowNullValue:     false,
 				AllowUnknownValues: true,
 			},
 		},
@@ -203,13 +209,13 @@ func (f *resourcesWithValuesFunction) Run(ctx context.Context, req function.RunR
 	}
 
 	if values.IsNull() {
-		resp.Error = function.NewArgumentFuncError(0, "Argument values is required and must not be null.")
+		resp.Error = function.NewArgumentFuncError(0, "Argument values is required and must not be null")
 
 		return
 	}
 
 	if values.IsUnknown() {
-		resp.Error = function.NewArgumentFuncError(0, "Argument values must be known before provider::cloudfucker::resources_with_values runs.")
+		resp.Error = function.NewArgumentFuncError(0, "Argument values must be known before provider::cloudfucker::resources_with_values runs")
 
 		return
 	}
@@ -232,7 +238,9 @@ func (f *resourcesWithValuesFunction) Run(ctx context.Context, req function.RunR
 		stringValue, ok := element.(types.String)
 		if !ok {
 			resp.Error = function.NewArgumentFuncError(0, fmt.Sprintf(
-				"Argument values key %q has unexpected value type %T; expected string.", key, element,
+				"Argument values key %q has unexpected value type %s; expected string",
+				key,
+				attributeValueTypeName(element),
 			))
 
 			return
@@ -240,7 +248,7 @@ func (f *resourcesWithValuesFunction) Run(ctx context.Context, req function.RunR
 
 		if stringValue.IsNull() {
 			resp.Error = function.NewArgumentFuncError(0, fmt.Sprintf(
-				"Argument values key %q must not be null.", key,
+				"Argument values key %q must not be null", key,
 			))
 
 			return
@@ -248,7 +256,7 @@ func (f *resourcesWithValuesFunction) Run(ctx context.Context, req function.RunR
 
 		if stringValue.IsUnknown() {
 			resp.Error = function.NewArgumentFuncError(0, fmt.Sprintf(
-				"Argument values key %q must be known before provider::cloudfucker::resources_with_values runs.", key,
+				"Argument values key %q must be known before provider::cloudfucker::resources_with_values runs", key,
 			))
 
 			return
@@ -256,7 +264,7 @@ func (f *resourcesWithValuesFunction) Run(ctx context.Context, req function.RunR
 
 		if err := validateResourceMapKey(key); err != nil {
 			resp.Error = function.NewArgumentFuncError(0, fmt.Sprintf(
-				"Argument values key %q %s.", key, err,
+				"Argument values key %q %s", key, err,
 			))
 
 			return
@@ -265,7 +273,7 @@ func (f *resourcesWithValuesFunction) Run(ctx context.Context, req function.RunR
 		value := stringValue.ValueString()
 		if value == "" {
 			resp.Error = function.NewArgumentFuncError(0, fmt.Sprintf(
-				"Argument values key %q must not be an empty string.", key,
+				"Argument values key %q must not be an empty string", key,
 			))
 
 			return

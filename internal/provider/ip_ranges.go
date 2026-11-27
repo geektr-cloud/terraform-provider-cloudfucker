@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -53,9 +54,9 @@ func (f ipFamily) accepted(addr netip.Addr) bool {
 	return addr.Is4()
 }
 
-// publicRangesClient is intentionally independent of apiClient: it never reads
-// provider credentials or the configured Cloudflare API base URL. Tests replace
-// it on a providerRuntime to point at a loopback endpoint.
+// publicRangesClient is intentionally independent of any provider
+// configuration: it reads only the fixed public Cloudflare endpoints. Tests
+// replace it on a providerRuntime to point at a loopback endpoint.
 type publicRangesClient struct {
 	endpoints  map[ipFamily]string
 	httpClient *http.Client
@@ -159,6 +160,24 @@ func safePublicRangesTransportError(ctx context.Context, family ipFamily, err er
 		family.description(),
 		transportFailureReason(ctx, err),
 	)
+}
+
+// transportFailureReason classifies an error without inspecting or exposing its
+// text. Callers only ever emit this fixed safe reason.
+func transportFailureReason(ctx context.Context, err error) string {
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled), errors.Is(err, context.Canceled):
+		return "was cancelled"
+	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
+		return "timed out"
+	default:
+		var netError net.Error
+		if errors.As(err, &netError) && netError.Timeout() {
+			return "timed out"
+		}
+
+		return "failed with a transport error"
+	}
 }
 
 // parsePublicRanges trims every line, ignores blank lines and preserves the

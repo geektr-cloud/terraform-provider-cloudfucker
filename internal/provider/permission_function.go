@@ -3,16 +3,14 @@ package provider
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/function"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-const (
-	permissionGroupsFunctionName        = "permission_groups"
-	accountPermissionGroupsFunctionName = "account_permission_groups"
-)
+const permissionGroupsFunctionName = "permission_groups"
 
 var permissionGroupObjectType = types.ObjectType{
 	AttrTypes: map[string]attr.Type{
@@ -20,21 +18,16 @@ var permissionGroupObjectType = types.ObjectType{
 	},
 }
 
+var permissionGroupNamesType = types.ListType{
+	ElemType: types.StringType,
+}
+
 // NewPermissionGroupsFunction returns provider::cloudfucker::permission_groups.
-func NewPermissionGroupsFunction(state *providerState) function.Function {
-	return &permissionGroupsFunction{state: state}
+func NewPermissionGroupsFunction() function.Function {
+	return &permissionGroupsFunction{}
 }
 
-// NewAccountPermissionGroupsFunction returns
-// provider::cloudfucker::account_permission_groups.
-func NewAccountPermissionGroupsFunction(state *providerState) function.Function {
-	return &permissionGroupsFunction{state: state, accountScoped: true}
-}
-
-type permissionGroupsFunction struct {
-	state         *providerState
-	accountScoped bool
-}
+type permissionGroupsFunction struct{}
 
 var _ function.Function = (*permissionGroupsFunction)(nil)
 
@@ -43,12 +36,6 @@ func (f *permissionGroupsFunction) Metadata(
 	_ function.MetadataRequest,
 	resp *function.MetadataResponse,
 ) {
-	if f.accountScoped {
-		resp.Name = accountPermissionGroupsFunctionName
-
-		return
-	}
-
 	resp.Name = permissionGroupsFunctionName
 }
 
@@ -57,60 +44,56 @@ func (f *permissionGroupsFunction) Definition(
 	_ function.DefinitionRequest,
 	resp *function.DefinitionResponse,
 ) {
-	parameters := []function.Parameter{
-		function.StringParameter{
-			Name:                "scope",
-			Description:         "Full Cloudflare permission group scope identifier.",
-			MarkdownDescription: "Full Cloudflare permission group scope identifier starting with `com.cloudflare.api.` or `com.cloudflare.edge.`.",
-			AllowNullValue:      true,
-			AllowUnknownValues:  true,
-		},
-		function.ListParameter{
-			ElementType:         types.StringType,
-			Name:                "names",
-			Description:         "Permission group names to resolve.",
-			MarkdownDescription: "Permission group names to resolve, matched case-sensitively and returned in the same order.",
-			AllowNullValue:      true,
-			AllowUnknownValues:  true,
-		},
-	}
-
-	summary := "Resolve Cloudflare permission group IDs from names and scope."
-	description := "Reads the Cloudflare user permission group catalog and returns the IDs of the requested " +
-		"permission groups in the same order as `names`. Every name must match exactly one permission group " +
-		"whose scopes contain `scope`."
-	markdownDescription := "Reads the Cloudflare user permission group catalog and returns the IDs of the " +
-		"requested permission groups in the same order as `names`.\n\n" +
-		"`scope` must be a full identifier beginning with `com.cloudflare.api.` or `com.cloudflare.edge.`. " +
-		"Names are matched case-sensitively against entries whose scopes contain `scope`. Missing names, " +
-		"ambiguous names, empty names and duplicate names are errors."
-
-	if f.accountScoped {
-		summary = "Resolve Cloudflare account permission group IDs from names and scope."
-		description = "Reads the Cloudflare permission group catalog for an account and returns the IDs of the " +
-			"requested permission groups in the same order as `names`."
-		markdownDescription = "Reads the Cloudflare permission group catalog for the given account and returns " +
-			"the IDs of the requested permission groups in the same order as `names`.\n\n" +
-			"`scope` must be a full identifier beginning with `com.cloudflare.api.` or `com.cloudflare.edge.`. " +
-			"Names are matched case-sensitively against entries whose scopes contain `scope`. Missing names, " +
-			"ambiguous names, empty names and duplicate names are errors."
-
-		parameters = append([]function.Parameter{
-			function.StringParameter{
-				Name:                "account_id",
-				Description:         "Cloudflare account identifier.",
-				MarkdownDescription: "Cloudflare account identifier whose permission group catalog should be read.",
-				AllowNullValue:      true,
-				AllowUnknownValues:  true,
-			},
-		}, parameters...)
-	}
-
 	resp.Definition = function.Definition{
-		Summary:             summary,
-		Description:         description,
-		MarkdownDescription: markdownDescription,
-		Parameters:          parameters,
+		Summary: "Resolve Cloudflare permission group IDs from a permission group catalog.",
+		Description: "Reads the result of a Cloudflare permission group list data source and returns the IDs " +
+			"of the requested permission groups. Requests are grouped by full scope identifiers; names are " +
+			"matched case-sensitively against entries whose scopes contain the scope and are returned in " +
+			"request order within each scope. Missing names, ambiguous names, empty names and duplicate names " +
+			"within one scope are errors.",
+		MarkdownDescription: "Reads the `result` attribute of a Cloudflare permission group list data source " +
+			"object and returns a `list(object({ id = string }))` of the requested permission groups.\n\n" +
+			"`catalog` accepts either `data.cloudflare_api_token_permission_groups_list` or " +
+			"`data.cloudflare_account_api_token_permission_groups_list`, or any object with a compatible " +
+			"`result` collection. `result` and each entry's `scopes` may be a list, set or tuple, so both HCL " +
+			"list literals and `jsondecode(...)` values are accepted. Additional object and entry attributes " +
+			"are ignored.\n\n" +
+			"`requests` maps each full `com.cloudflare.api.*` or `com.cloudflare.edge.*` scope to the " +
+			"permission group names requested for that scope, for example " +
+			"`{ \"com.cloudflare.api.account\" = [\"D1 Edit\", \"Workers KV Storage Edit\"] }`. Scopes are " +
+			"processed in sorted order and names keep their order within a scope. Names are matched " +
+			"case-sensitively against entries whose `scopes` contain the scope. Missing names, ambiguous " +
+			"names, empty names, duplicate names within one scope, null values and malformed scope keys are " +
+			"errors. An empty `requests` map returns an empty list; a scope with no names contributes no entries.\n\n" +
+			"Unknown `catalog` values, unknown `result` values, unknown consumed entry fields (`id`, `name`, " +
+			"`scopes`) and unknown request values return an unknown list so that the data source can resolve " +
+			"them before the function is evaluated. Unknown ignored fields such as `category`, `is_selectable` " +
+			"or other top-level catalog attributes do not affect the result.",
+		Parameters: []function.Parameter{
+			function.DynamicParameter{
+				Name:                "catalog",
+				Description:         "Cloudflare permission group list data source object.",
+				MarkdownDescription: "A Cloudflare permission group list data source object, such as `data.cloudflare_api_token_permission_groups_list.all`. The function reads its `result` collection.",
+				// Null is rejected by OpenTofu as an invalid function
+				// argument. Unknown values are handled explicitly so they
+				// produce a typed unknown result. Run keeps its null defense
+				// for direct calls.
+				AllowNullValue:     false,
+				AllowUnknownValues: true,
+			},
+			function.MapParameter{
+				Name:        "requests",
+				ElementType: permissionGroupNamesType,
+				Description: "Permission group names keyed by full scope identifier.",
+				MarkdownDescription: "Map of full `com.cloudflare.api.*` or `com.cloudflare.edge.*` scope " +
+					"identifiers to the permission group names requested for that scope.",
+				// Null is rejected by OpenTofu as an invalid function
+				// argument. Unknown values are handled explicitly. Run keeps
+				// its null defense for direct calls.
+				AllowNullValue:     false,
+				AllowUnknownValues: true,
+			},
+		},
 		Return: function.ListReturn{
 			ElementType: permissionGroupObjectType,
 		},
@@ -122,274 +105,515 @@ func (f *permissionGroupsFunction) Run(
 	req function.RunRequest,
 	resp *function.RunResponse,
 ) {
-	name := permissionGroupsFunctionName
-	if f.accountScoped {
-		name = accountPermissionGroupsFunctionName
-	}
-
 	var (
-		accountID types.String
-		scope     types.String
-		names     types.List
+		catalog  attr.Value
+		requests types.Map
 	)
 
-	if f.accountScoped {
-		if funcErr := req.Arguments.Get(ctx, &accountID, &scope, &names); funcErr != nil {
-			resp.Error = funcErr
-
-			return
-		}
-	} else {
-		if funcErr := req.Arguments.Get(ctx, &scope, &names); funcErr != nil {
-			resp.Error = funcErr
-
-			return
-		}
-	}
-
-	accountIDIndex := int64(0)
-	scopeIndex := int64(0)
-	namesIndex := int64(1)
-
-	if f.accountScoped {
-		if funcErr := validateKnownString(accountID, accountIDIndex, "account_id", name); funcErr != nil {
-			resp.Error = funcErr
-
-			return
-		}
-
-		if accountID.ValueString() == "" {
-			resp.Error = function.NewArgumentFuncError(accountIDIndex, "Argument account_id must not be empty.")
-
-			return
-		}
-
-		if accountID.ValueString() == "." || accountID.ValueString() == ".." {
-			resp.Error = function.NewArgumentFuncError(
-				accountIDIndex,
-				"Argument account_id must not be a dot or dot-dot path segment.",
-			)
-
-			return
-		}
-
-		scopeIndex = 1
-		namesIndex = 2
-	}
-
-	if funcErr := validateKnownString(scope, scopeIndex, "scope", name); funcErr != nil {
+	if funcErr := req.Arguments.Get(ctx, &catalog, &requests); funcErr != nil {
 		resp.Error = funcErr
 
 		return
 	}
 
-	if funcErr := validateScopeArgument(scope.ValueString(), scopeIndex); funcErr != nil {
-		resp.Error = funcErr
+	if catalog == nil || catalog.IsNull() {
+		resp.Error = function.NewArgumentFuncError(
+			0,
+			"Argument catalog is required and must not be null",
+		)
 
 		return
 	}
 
-	requestedNames, funcErr := validateNamesArgument(names, namesIndex, name)
+	if catalog.IsUnknown() {
+		resp.Error = setUnknownPermissionGroupResult(ctx, resp)
+
+		return
+	}
+
+	catalogValue := catalog
+	if dynamic, ok := catalogValue.(types.Dynamic); ok {
+		catalogValue = dynamic.UnderlyingValue()
+	}
+
+	if catalogValue == nil {
+		// A known dynamic without an underlying value cannot be decoded. Treat
+		// it like an unknown value rather than panicking.
+		resp.Error = setUnknownPermissionGroupResult(ctx, resp)
+
+		return
+	}
+
+	if catalogValue.IsNull() {
+		resp.Error = function.NewArgumentFuncError(
+			0,
+			"Argument catalog is required and must not be null",
+		)
+
+		return
+	}
+
+	if catalogValue.IsUnknown() {
+		resp.Error = setUnknownPermissionGroupResult(ctx, resp)
+
+		return
+	}
+
+	catalogObject, ok := catalogValue.(types.Object)
+	if !ok {
+		resp.Error = function.NewArgumentFuncError(0, fmt.Sprintf(
+			"Argument catalog must be an object with a result attribute; got %s",
+			attributeValueTypeName(catalogValue),
+		))
+
+		return
+	}
+
+	entries, unknown, funcErr := decodePermissionGroupCatalog(catalogObject)
 	if funcErr != nil {
 		resp.Error = funcErr
 
 		return
 	}
 
-	if len(requestedNames) == 0 {
-		resp.Error = resp.Result.Set(ctx, emptyPermissionGroupList())
+	if unknown {
+		resp.Error = setUnknownPermissionGroupResult(ctx, resp)
 
 		return
 	}
 
-	runtime, err := f.state.getRuntime(ctx)
-	if err != nil {
-		resp.Error = function.NewFuncError("Unable to initialize the Cloudflare API client: " + err.Error())
-
-		return
-	}
-
-	if !runtime.client.credentials.present() {
-		resp.Error = function.NewFuncError(
-			"Cloudflare API credentials are not configured. Set api_token, api_key with email, or " +
-				"api_user_service_key, or the corresponding environment variables.",
+	switch {
+	case requests.IsNull():
+		resp.Error = function.NewArgumentFuncError(
+			1,
+			"Argument requests is required and must not be null",
 		)
 
 		return
-	}
-
-	kind := catalogKindUser
-	catalogAccountID := ""
-
-	if f.accountScoped {
-		kind = catalogKindAccount
-		catalogAccountID = accountID.ValueString()
-	}
-
-	catalog, err := runtime.permissionCatalog(ctx, kind, catalogAccountID)
-	if err != nil {
-		resp.Error = function.NewFuncError("Unable to read the Cloudflare permission group catalog: " + err.Error())
+	case requests.IsUnknown():
+		resp.Error = setUnknownPermissionGroupResult(ctx, resp)
 
 		return
 	}
 
-	values := make([]attr.Value, 0, len(requestedNames))
+	decoded, unknown, funcErr := decodePermissionGroupRequests(requests)
+	if funcErr != nil {
+		resp.Error = funcErr
 
-	for index, requestedName := range requestedNames {
-		var matches []permissionGroup
+		return
+	}
 
-		for _, entry := range catalog {
-			if entry.Name == requestedName && containsScope(entry.Scopes, scope.ValueString()) {
-				matches = append(matches, entry)
+	if unknown {
+		resp.Error = setUnknownPermissionGroupResult(ctx, resp)
+
+		return
+	}
+
+	values := make([]attr.Value, 0)
+
+	for _, request := range decoded {
+		for _, requestedName := range request.names {
+			var (
+				match *permissionGroupCatalogEntry
+				count int
+			)
+
+			for index := range entries {
+				entry := &entries[index]
+				if entry.name == requestedName && containsScope(entry.scopes, request.scope) {
+					match = entry
+					count++
+				}
 			}
-		}
 
-		switch len(matches) {
-		case 0:
-			resp.Error = function.NewArgumentFuncError(
-				namesIndex,
-				fmt.Sprintf(
-					"Permission group %q with scope %q was not found in the %s permission group catalog (names element %d).",
+			switch count {
+			case 0:
+				resp.Error = function.NewArgumentFuncError(1, fmt.Sprintf(
+					"Permission group name %q with scope %q was not found in the permission group catalog",
 					requestedName,
-					scope.ValueString(),
-					catalogKindDescription(kind),
-					index,
-				),
-			)
+					request.scope,
+				))
 
-			return
-		case 1:
-			values = append(values, types.ObjectValueMust(permissionGroupObjectType.AttrTypes, map[string]attr.Value{
-				"id": types.StringValue(matches[0].ID),
-			}))
-		default:
-			resp.Error = function.NewArgumentFuncError(
-				namesIndex,
-				fmt.Sprintf(
-					"Permission group name %q with scope %q is ambiguous: the %s permission group catalog "+
-						"returned %d matching entries (names element %d).",
+				return
+			case 1:
+				values = append(values, types.ObjectValueMust(permissionGroupObjectType.AttrTypes, map[string]attr.Value{
+					"id": types.StringValue(match.id),
+				}))
+			default:
+				resp.Error = function.NewArgumentFuncError(1, fmt.Sprintf(
+					"Permission group name %q with scope %q is ambiguous: the permission group catalog "+
+						"returned %d matching entries",
 					requestedName,
-					scope.ValueString(),
-					catalogKindDescription(kind),
-					len(matches),
-					index,
-				),
-			)
+					request.scope,
+					count,
+				))
 
-			return
+				return
+			}
 		}
 	}
 
 	resp.Error = resp.Result.Set(ctx, types.ListValueMust(permissionGroupObjectType, values))
 }
 
-func validateKnownString(
-	value types.String,
-	index int64,
-	argumentName string,
-	functionName string,
-) *function.FuncError {
-	if value.IsNull() {
-		return function.NewArgumentFuncError(
-			index,
-			fmt.Sprintf(
-				"Argument %s is required and must not be null when provider::cloudfucker::%s runs.",
-				argumentName,
-				functionName,
-			),
+type permissionGroupCatalogEntry struct {
+	id     string
+	name   string
+	scopes []string
+}
+
+type permissionGroupRequest struct {
+	scope string
+	names []string
+}
+
+func decodePermissionGroupCatalog(
+	catalog types.Object,
+) ([]permissionGroupCatalogEntry, bool, *function.FuncError) {
+	resultValue, ok := catalog.Attributes()["result"]
+	if !ok || resultValue == nil {
+		return nil, false, function.NewArgumentFuncError(
+			0,
+			"Argument catalog must contain a result attribute",
 		)
+	}
+
+	if resultValue.IsNull() {
+		return nil, false, function.NewArgumentFuncError(
+			0,
+			"Argument catalog result must not be null",
+		)
+	}
+
+	if resultValue.IsUnknown() {
+		return nil, true, nil
+	}
+
+	elements, ok := collectionElements(resultValue)
+	if !ok {
+		return nil, false, function.NewArgumentFuncError(0, fmt.Sprintf(
+			"Argument catalog result must be a list, set or tuple of objects; got %s",
+			attributeValueTypeName(resultValue),
+		))
+	}
+
+	entries := make([]permissionGroupCatalogEntry, 0, len(elements))
+
+	for index, element := range elements {
+		if element == nil || element.IsNull() {
+			return nil, false, function.NewArgumentFuncError(0, fmt.Sprintf(
+				"Argument catalog result element %d must not be null",
+				index,
+			))
+		}
+
+		if element.IsUnknown() {
+			return nil, true, nil
+		}
+
+		entryObject, ok := element.(types.Object)
+		if !ok {
+			return nil, false, function.NewArgumentFuncError(0, fmt.Sprintf(
+				"Argument catalog result element %d must be an object; got %s",
+				index,
+				attributeValueTypeName(element),
+			))
+		}
+
+		entry, unknown, funcErr := decodePermissionGroupCatalogEntry(entryObject, index)
+		if funcErr != nil {
+			return nil, false, funcErr
+		}
+
+		if unknown {
+			return nil, true, nil
+		}
+
+		entries = append(entries, entry)
+	}
+
+	return entries, false, nil
+}
+
+func decodePermissionGroupCatalogEntry(
+	entry types.Object,
+	index int,
+) (permissionGroupCatalogEntry, bool, *function.FuncError) {
+	id, unknown, funcErr := decodePermissionGroupCatalogString(entry, index, "id")
+	if funcErr != nil || unknown {
+		return permissionGroupCatalogEntry{}, unknown, funcErr
+	}
+
+	name, unknown, funcErr := decodePermissionGroupCatalogString(entry, index, "name")
+	if funcErr != nil || unknown {
+		return permissionGroupCatalogEntry{}, unknown, funcErr
+	}
+
+	scopesValue, ok := entry.Attributes()["scopes"]
+	if !ok || scopesValue == nil {
+		return permissionGroupCatalogEntry{}, false, function.NewArgumentFuncError(0, fmt.Sprintf(
+			"Argument catalog result element %d must contain scopes",
+			index,
+		))
+	}
+
+	if scopesValue.IsNull() {
+		return permissionGroupCatalogEntry{}, false, function.NewArgumentFuncError(0, fmt.Sprintf(
+			"Argument catalog result element %d scopes must not be null",
+			index,
+		))
+	}
+
+	if scopesValue.IsUnknown() {
+		return permissionGroupCatalogEntry{}, true, nil
+	}
+
+	scopeElements, ok := collectionElements(scopesValue)
+	if !ok {
+		return permissionGroupCatalogEntry{}, false, function.NewArgumentFuncError(0, fmt.Sprintf(
+			"Argument catalog result element %d scopes must be a list, set or tuple of strings; got %s",
+			index,
+			attributeValueTypeName(scopesValue),
+		))
+	}
+
+	scopes := make([]string, 0, len(scopeElements))
+
+	for scopeIndex, scopeElement := range scopeElements {
+		if scopeElement == nil || scopeElement.IsNull() {
+			return permissionGroupCatalogEntry{}, false, function.NewArgumentFuncError(0, fmt.Sprintf(
+				"Argument catalog result element %d scopes element %d must not be null",
+				index,
+				scopeIndex,
+			))
+		}
+
+		if scopeElement.IsUnknown() {
+			return permissionGroupCatalogEntry{}, true, nil
+		}
+
+		scopeValue, ok := scopeElement.(types.String)
+		if !ok {
+			return permissionGroupCatalogEntry{}, false, function.NewArgumentFuncError(0, fmt.Sprintf(
+				"Argument catalog result element %d scopes element %d must be a string; got %s",
+				index,
+				scopeIndex,
+				attributeValueTypeName(scopeElement),
+			))
+		}
+
+		scopes = append(scopes, scopeValue.ValueString())
+	}
+
+	return permissionGroupCatalogEntry{
+		id:     id,
+		name:   name,
+		scopes: scopes,
+	}, false, nil
+}
+
+func decodePermissionGroupCatalogString(
+	entry types.Object,
+	index int,
+	attribute string,
+) (string, bool, *function.FuncError) {
+	value, ok := entry.Attributes()[attribute]
+	if !ok || value == nil {
+		return "", false, function.NewArgumentFuncError(0, fmt.Sprintf(
+			"Argument catalog result element %d must contain %s",
+			index,
+			attribute,
+		))
+	}
+
+	if value.IsNull() {
+		return "", false, function.NewArgumentFuncError(0, fmt.Sprintf(
+			"Argument catalog result element %d %s must not be null",
+			index,
+			attribute,
+		))
 	}
 
 	if value.IsUnknown() {
-		return function.NewArgumentFuncError(
-			index,
-			fmt.Sprintf("Argument %s must be known before provider::cloudfucker::%s runs.", argumentName, functionName),
-		)
+		return "", true, nil
 	}
 
-	return nil
+	stringValue, ok := value.(types.String)
+	if !ok {
+		return "", false, function.NewArgumentFuncError(0, fmt.Sprintf(
+			"Argument catalog result element %d %s must be a string; got %s",
+			index,
+			attribute,
+			attributeValueTypeName(value),
+		))
+	}
+
+	return stringValue.ValueString(), false, nil
 }
 
-func validateScopeArgument(scope string, index int64) *function.FuncError {
-	if err := validateCloudflareIdentifier(scope); err != nil {
-		return function.NewArgumentFuncError(
-			index,
-			"Argument scope must be a full Cloudflare permission group scope: "+err.Error()+".",
-		)
+func decodePermissionGroupRequests(
+	requests types.Map,
+) ([]permissionGroupRequest, bool, *function.FuncError) {
+	elements := requests.Elements()
+	scopes := make([]string, 0, len(elements))
+
+	for scope := range elements {
+		scopes = append(scopes, scope)
 	}
 
-	return nil
-}
+	// Map iteration is unordered. Processing scopes in sorted order keeps both
+	// the result order and any reported error deterministic.
+	slices.Sort(scopes)
 
-func validateNamesArgument(
-	names types.List,
-	index int64,
-	functionName string,
-) ([]string, *function.FuncError) {
-	if names.IsNull() {
-		return nil, function.NewArgumentFuncError(
-			index,
-			fmt.Sprintf(
-				"Argument names is required and must not be null when provider::cloudfucker::%s runs.",
-				functionName,
-			),
-		)
-	}
+	decoded := make([]permissionGroupRequest, 0, len(scopes))
 
-	if names.IsUnknown() {
-		return nil, function.NewArgumentFuncError(
-			index,
-			fmt.Sprintf("Argument names must be known before provider::cloudfucker::%s runs.", functionName),
-		)
-	}
-
-	elements := names.Elements()
-	namesList := make([]string, 0, len(elements))
-	seen := make(map[string]struct{}, len(elements))
-
-	for elementIndex, element := range elements {
-		value, ok := element.(types.String)
-		if !ok {
-			return nil, function.NewArgumentFuncError(
-				index,
-				fmt.Sprintf("Argument names element %d must be a string.", elementIndex),
-			)
+	for _, scope := range scopes {
+		if err := validateCloudflareIdentifier(scope); err != nil {
+			return nil, false, function.NewArgumentFuncError(1, fmt.Sprintf(
+				"Argument requests scope key %q must be a full Cloudflare permission group scope: %s",
+				scope,
+				err,
+			))
 		}
 
-		if value.IsNull() {
-			return nil, function.NewArgumentFuncError(
-				index,
-				fmt.Sprintf("Argument names element %d must not be null.", elementIndex),
-			)
+		value := elements[scope]
+		if value == nil || value.IsNull() {
+			return nil, false, function.NewArgumentFuncError(1, fmt.Sprintf(
+				"Argument requests value for scope %q must not be null",
+				scope,
+			))
 		}
 
 		if value.IsUnknown() {
-			return nil, function.NewArgumentFuncError(
-				index,
-				fmt.Sprintf("Argument names element %d must be known before the function runs.", elementIndex),
-			)
+			return nil, true, nil
 		}
 
-		name := value.ValueString()
-		if name == "" {
-			return nil, function.NewArgumentFuncError(
+		namesList, ok := value.(types.List)
+		if !ok {
+			return nil, false, function.NewArgumentFuncError(1, fmt.Sprintf(
+				"Argument requests value for scope %q must be a list of strings; got %s",
+				scope,
+				attributeValueTypeName(value),
+			))
+		}
+
+		names, unknown, funcErr := decodePermissionGroupNames(namesList, scope)
+		if funcErr != nil {
+			return nil, false, funcErr
+		}
+
+		if unknown {
+			return nil, true, nil
+		}
+
+		decoded = append(decoded, permissionGroupRequest{
+			scope: scope,
+			names: names,
+		})
+	}
+
+	return decoded, false, nil
+}
+
+func decodePermissionGroupNames(
+	names types.List,
+	scope string,
+) ([]string, bool, *function.FuncError) {
+	elements := names.Elements()
+	decoded := make([]string, 0, len(elements))
+	seen := make(map[string]struct{}, len(elements))
+
+	for index, element := range elements {
+		if element == nil || element.IsNull() {
+			return nil, false, function.NewArgumentFuncError(1, fmt.Sprintf(
+				"Argument requests value for scope %q element %d must not be null",
+				scope,
 				index,
-				fmt.Sprintf("Argument names element %d must not be empty.", elementIndex),
-			)
+			))
+		}
+
+		if element.IsUnknown() {
+			return nil, true, nil
+		}
+
+		stringValue, ok := element.(types.String)
+		if !ok {
+			return nil, false, function.NewArgumentFuncError(1, fmt.Sprintf(
+				"Argument requests value for scope %q element %d must be a string; got %s",
+				scope,
+				index,
+				attributeValueTypeName(element),
+			))
+		}
+
+		name := stringValue.ValueString()
+		if name == "" {
+			return nil, false, function.NewArgumentFuncError(1, fmt.Sprintf(
+				"Argument requests value for scope %q element %d must not be empty",
+				scope,
+				index,
+			))
 		}
 
 		if _, duplicate := seen[name]; duplicate {
-			return nil, function.NewArgumentFuncError(
+			return nil, false, function.NewArgumentFuncError(1, fmt.Sprintf(
+				"Argument requests value for scope %q contains duplicate permission group name %q at element %d",
+				scope,
+				name,
 				index,
-				fmt.Sprintf("Argument names contains duplicate permission group name %q at element %d.", name, elementIndex),
-			)
+			))
 		}
 
 		seen[name] = struct{}{}
-		namesList = append(namesList, name)
+		decoded = append(decoded, name)
 	}
 
-	return namesList, nil
+	return decoded, false, nil
+}
+
+// collectionElements returns the elements of a list, set or tuple. The official
+// data sources return lists, while HCL list literals and jsondecode results are
+// tuples, and callers may supply sets; all three carry the same element values.
+func collectionElements(value attr.Value) ([]attr.Value, bool) {
+	switch collection := value.(type) {
+	case types.List:
+		return collection.Elements(), true
+	case types.Set:
+		return collection.Elements(), true
+	case types.Tuple:
+		return collection.Elements(), true
+	default:
+		return nil, false
+	}
+}
+
+// attributeValueTypeName returns a Terraform-facing type name so function
+// errors do not expose terraform-plugin-framework basetypes type names.
+func attributeValueTypeName(value attr.Value) string {
+	switch value.(type) {
+	case nil:
+		return "null"
+	case types.String:
+		return "string"
+	case types.Bool:
+		return "bool"
+	case types.Number, types.Int64, types.Float64, types.Int32, types.Float32:
+		return "number"
+	case types.List:
+		return "list"
+	case types.Set:
+		return "set"
+	case types.Tuple:
+		return "tuple"
+	case types.Map:
+		return "map"
+	case types.Object:
+		return "object"
+	case types.Dynamic:
+		return "dynamic"
+	default:
+		return "unknown value"
+	}
 }
 
 func containsScope(scopes []string, scope string) bool {
@@ -402,14 +626,6 @@ func containsScope(scopes []string, scope string) bool {
 	return false
 }
 
-func catalogKindDescription(kind catalogKind) string {
-	if kind == catalogKindAccount {
-		return "account"
-	}
-
-	return "user"
-}
-
-func emptyPermissionGroupList() types.List {
-	return types.ListValueMust(permissionGroupObjectType, []attr.Value{})
+func setUnknownPermissionGroupResult(ctx context.Context, resp *function.RunResponse) *function.FuncError {
+	return resp.Result.Set(ctx, types.ListUnknown(permissionGroupObjectType))
 }

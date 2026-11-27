@@ -2,10 +2,7 @@ package provider
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -13,12 +10,41 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-const zoneScope = "com.cloudflare.api.account.zone"
-const accountScope = "com.cloudflare.api.account"
-const r2Scope = "com.cloudflare.edge.r2.bucket"
+const (
+	testZoneScope    = "com.cloudflare.api.account.zone"
+	testAccountScope = "com.cloudflare.api.account"
+	testR2Scope      = "com.cloudflare.edge.r2.bucket"
+)
+
+var (
+	testCatalogEntryType = types.ObjectType{
+		AttrTypes: map[string]attr.Type{
+			"category":      types.StringType,
+			"id":            types.StringType,
+			"is_selectable": types.BoolType,
+			"name":          types.StringType,
+			"scopes":        types.ListType{ElemType: types.StringType},
+		},
+	}
+
+	testCatalogAttrTypes = map[string]attr.Type{
+		"max_items": types.Int64Type,
+		"name":      types.StringType,
+		"result":    types.ListType{ElemType: testCatalogEntryType},
+		"scope":     types.StringType,
+	}
+
+	testMinimalEntryType = types.ObjectType{
+		AttrTypes: map[string]attr.Type{
+			"id":     types.StringType,
+			"name":   types.StringType,
+			"scopes": types.ListType{ElemType: types.StringType},
+		},
+	}
+)
 
 func TestPermissionGroupsFunctionMetadataAndDefinition(t *testing.T) {
-	f := NewPermissionGroupsFunction(newProviderState("dev", "1.19.0"))
+	f := NewPermissionGroupsFunction()
 
 	var metadata function.MetadataResponse
 	f.Metadata(context.Background(), function.MetadataRequest{}, &metadata)
@@ -38,23 +64,26 @@ func TestPermissionGroupsFunctionMetadataAndDefinition(t *testing.T) {
 		t.Fatalf("parameters = %d, want 2", len(definition.Definition.Parameters))
 	}
 
-	scopeParameter, ok := definition.Definition.Parameters[0].(function.StringParameter)
-	if !ok || scopeParameter.Name != "scope" {
+	catalogParameter, ok := definition.Definition.Parameters[0].(function.DynamicParameter)
+	if !ok || catalogParameter.Name != "catalog" {
 		t.Fatalf("parameter 0 = %#v", definition.Definition.Parameters[0])
 	}
 
-	namesParameter, ok := definition.Definition.Parameters[1].(function.ListParameter)
-	if !ok || namesParameter.Name != "names" {
+	requestsParameter, ok := definition.Definition.Parameters[1].(function.MapParameter)
+	if !ok || requestsParameter.Name != "requests" {
 		t.Fatalf("parameter 1 = %#v", definition.Definition.Parameters[1])
 	}
 
-	if namesParameter.ElementType != types.StringType {
-		t.Fatalf("names element type = %v", namesParameter.ElementType)
+	if !requestsParameter.ElementType.Equal(permissionGroupNamesType) {
+		t.Fatalf("requests element type = %v", requestsParameter.ElementType)
 	}
 
-	if !scopeParameter.AllowNullValue || !scopeParameter.AllowUnknownValues ||
-		!namesParameter.AllowNullValue || !namesParameter.AllowUnknownValues {
-		t.Fatal("parameters must handle null and unknown values explicitly")
+	if catalogParameter.AllowNullValue || requestsParameter.AllowNullValue {
+		t.Fatal("parameters must reject null values so OpenTofu reports an invalid function argument")
+	}
+
+	if !catalogParameter.AllowUnknownValues || !requestsParameter.AllowUnknownValues {
+		t.Fatal("parameters must handle unknown values explicitly")
 	}
 
 	listReturn, ok := definition.Definition.Return.(function.ListReturn)
@@ -62,531 +91,875 @@ func TestPermissionGroupsFunctionMetadataAndDefinition(t *testing.T) {
 		t.Fatalf("return type = %T, want ListReturn", definition.Definition.Return)
 	}
 
-	objectType, ok := listReturn.ElementType.(types.ObjectType)
-	if !ok {
-		t.Fatalf("return element type = %T, want types.ObjectType", listReturn.ElementType)
-	}
-
-	if objectType.AttrTypes["id"] != types.StringType {
-		t.Fatalf("return object id type = %v", objectType.AttrTypes["id"])
+	if !listReturn.ElementType.Equal(permissionGroupObjectType) {
+		t.Fatalf("return element type = %v", listReturn.ElementType)
 	}
 }
 
-func TestAccountPermissionGroupsFunctionDefinition(t *testing.T) {
-	f := NewAccountPermissionGroupsFunction(newProviderState("dev", "1.19.0"))
-
-	var metadata function.MetadataResponse
-	f.Metadata(context.Background(), function.MetadataRequest{}, &metadata)
-
-	if metadata.Name != accountPermissionGroupsFunctionName {
-		t.Fatalf("name = %q", metadata.Name)
-	}
-
-	var definition function.DefinitionResponse
-	f.Definition(context.Background(), function.DefinitionRequest{}, &definition)
-
-	if definition.Diagnostics.HasError() {
-		t.Fatalf("unexpected diagnostics: %v", definition.Diagnostics.Errors())
-	}
-
-	if len(definition.Definition.Parameters) != 3 {
-		t.Fatalf("parameters = %d, want 3", len(definition.Definition.Parameters))
-	}
-
-	accountParameter, ok := definition.Definition.Parameters[0].(function.StringParameter)
-	if !ok || accountParameter.Name != "account_id" {
-		t.Fatalf("parameter 0 = %#v", definition.Definition.Parameters[0])
-	}
-}
-
-func TestPermissionGroupsFunctionMatchesOrderAndScopes(t *testing.T) {
-	var gotPath string
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		_, _ = w.Write([]byte(`{"success":true,"result":[
-			{"id":"zone-read","name":"Zone Read","scopes":["com.cloudflare.api.account.zone"]},
-			{"id":"dns-read","name":"DNS Read","scopes":["com.cloudflare.api.account.zone","com.cloudflare.edge.r2.bucket"]},
-			{"id":"r2-bucket","name":"R2 Bucket","scopes":["com.cloudflare.edge.r2.bucket"]}
-		]}`))
-	}))
-	defer server.Close()
-
-	state := stateWithRuntime(t, testRuntime(t, server.URL, map[string]string{apiTokenSchemaKey: "token-value"}))
-	f := NewPermissionGroupsFunction(state)
-
-	resp := runPermissionFunction(t, f,
-		types.StringValue(zoneScope),
-		permissionStringList("DNS Read", "Zone Read"),
+func TestPermissionGroupsFunctionResolvesOfficialCatalogObject(t *testing.T) {
+	catalog := officialPermissionCatalog(
+		officialPermissionEntry("d1-edit", "D1 Edit", testAccountScope),
+		officialPermissionEntry("kv-edit", "Workers KV Storage Edit", testAccountScope),
+		officialPermissionEntry("dns-write", "DNS Write", testZoneScope),
 	)
 
-	ids := resultIDs(t, resp)
-	if gotPath != "/user/tokens/permission_groups" {
-		t.Fatalf("path = %q", gotPath)
+	resp := runPermissionGroupsFunction(t, types.DynamicValue(catalog), permissionRequests(map[string]attr.Value{
+		testAccountScope: permissionNames("D1 Edit", "Workers KV Storage Edit"),
+		testZoneScope:    permissionNames("DNS Write"),
+	}))
+
+	ids := permissionResultIDs(t, resp)
+	want := []string{"d1-edit", "kv-edit", "dns-write"}
+
+	if len(ids) != len(want) {
+		t.Fatalf("ids = %v, want %v", ids, want)
 	}
 
-	if len(ids) != 2 || ids[0] != "dns-read" || ids[1] != "zone-read" {
+	for index := range want {
+		if ids[index] != want[index] {
+			t.Fatalf("ids = %v, want %v", ids, want)
+		}
+	}
+}
+
+func TestPermissionGroupsFunctionProcessesScopesSortedAndNamesInOrder(t *testing.T) {
+	catalog := officialPermissionCatalog(
+		officialPermissionEntry("zone-read", "Zone Read", testZoneScope),
+		officialPermissionEntry("dns-write", "DNS Write", testZoneScope),
+		officialPermissionEntry("r2-bucket", "R2 Bucket", testR2Scope),
+	)
+
+	resp := runPermissionGroupsFunction(t, types.DynamicValue(catalog), permissionRequests(map[string]attr.Value{
+		testR2Scope:   permissionNames("R2 Bucket"),
+		testZoneScope: permissionNames("DNS Write", "Zone Read"),
+	}))
+
+	ids := permissionResultIDs(t, resp)
+	want := []string{"dns-write", "zone-read", "r2-bucket"}
+
+	if strings.Join(ids, ",") != strings.Join(want, ",") {
+		t.Fatalf("ids = %v, want %v", ids, want)
+	}
+}
+
+func TestPermissionGroupsFunctionMatchesScopesByContainment(t *testing.T) {
+	catalog := officialPermissionCatalog(
+		officialPermissionEntry("dns-write", "DNS Write", testAccountScope, testZoneScope),
+	)
+
+	resp := runPermissionGroupsFunction(t, types.DynamicValue(catalog), permissionRequests(map[string]attr.Value{
+		testAccountScope: permissionNames("DNS Write"),
+		testZoneScope:    permissionNames("DNS Write"),
+	}))
+
+	ids := permissionResultIDs(t, resp)
+	want := []string{"dns-write", "dns-write"}
+
+	if strings.Join(ids, ",") != strings.Join(want, ",") {
+		t.Fatalf("ids = %v, want %v", ids, want)
+	}
+}
+
+func TestPermissionGroupsFunctionAllowsSameNameInDifferentScopes(t *testing.T) {
+	catalog := officialPermissionCatalog(
+		officialPermissionEntry("account-dns-write", "DNS Write", testAccountScope),
+		officialPermissionEntry("zone-dns-write", "DNS Write", testZoneScope),
+	)
+
+	resp := runPermissionGroupsFunction(t, types.DynamicValue(catalog), permissionRequests(map[string]attr.Value{
+		testAccountScope: permissionNames("DNS Write"),
+		testZoneScope:    permissionNames("DNS Write"),
+	}))
+
+	ids := permissionResultIDs(t, resp)
+	want := []string{"account-dns-write", "zone-dns-write"}
+
+	if strings.Join(ids, ",") != strings.Join(want, ",") {
+		t.Fatalf("ids = %v, want %v", ids, want)
+	}
+}
+
+func TestPermissionGroupsFunctionDecodesMinimalCatalogObject(t *testing.T) {
+	entry := permissionCatalogEntryObject(map[string]attr.Value{
+		"id":     types.StringValue("dns-write"),
+		"name":   types.StringValue("DNS Write"),
+		"scopes": permissionNames(testZoneScope),
+	})
+	catalog := catalogObjectWithAttributeTypes(map[string]attr.Type{
+		"result": types.ListType{ElemType: testMinimalEntryType},
+	}, map[string]attr.Value{
+		"result": types.ListValueMust(testMinimalEntryType, []attr.Value{entry}),
+	})
+
+	resp := runPermissionGroupsFunction(t, types.DynamicValue(catalog), permissionRequests(map[string]attr.Value{
+		testZoneScope: permissionNames("DNS Write"),
+	}))
+
+	ids := permissionResultIDs(t, resp)
+	if len(ids) != 1 || ids[0] != "dns-write" {
 		t.Fatalf("ids = %v", ids)
 	}
-
-	edgeResp := runPermissionFunction(t, f,
-		types.StringValue(r2Scope),
-		permissionStringList("R2 Bucket", "DNS Read"),
-	)
-
-	edgeIDs := resultIDs(t, edgeResp)
-	if len(edgeIDs) != 2 || edgeIDs[0] != "r2-bucket" || edgeIDs[1] != "dns-read" {
-		t.Fatalf("edge ids = %v", edgeIDs)
-	}
 }
 
-func TestAccountPermissionGroupsFunctionUsesAccountPath(t *testing.T) {
-	var gotPath string
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		_, _ = w.Write([]byte(`{"success":true,"result":[
-			{"id":"zone-read","name":"Zone Read","scopes":["com.cloudflare.api.account.zone"]}
-		]}`))
-	}))
-	defer server.Close()
-
-	state := stateWithRuntime(t, testRuntime(t, server.URL, map[string]string{apiTokenSchemaKey: "token-value"}))
-	f := NewAccountPermissionGroupsFunction(state)
-
-	resp := runPermissionFunction(t, f,
-		types.StringValue("account-123"),
-		types.StringValue(zoneScope),
-		permissionStringList("Zone Read"),
-	)
-
-	ids := resultIDs(t, resp)
-	if gotPath != "/accounts/account-123/tokens/permission_groups" {
-		t.Fatalf("path = %q", gotPath)
-	}
-
-	if len(ids) != 1 || ids[0] != "zone-read" {
-		t.Fatalf("ids = %v", ids)
-	}
-}
-
-func TestPermissionGroupsFunctionNameMatchingIsCaseSensitive(t *testing.T) {
-	server := catalogServer(t, `{"success":true,"result":[
-		{"id":"zone-read","name":"Zone Read","scopes":["com.cloudflare.api.account.zone"]}
-	]}`)
-	defer server.Close()
-
-	state := stateWithRuntime(t, testRuntime(t, server.URL, map[string]string{apiTokenSchemaKey: "token-value"}))
-	f := NewPermissionGroupsFunction(state)
-
-	resp := runPermissionFunction(t, f,
-		types.StringValue(zoneScope),
-		permissionStringList("zone read"),
-	)
-
-	requireArgumentError(t, resp, 1, "was not found")
-}
-
-func TestPermissionGroupsFunctionRejectsMissingAndAmbiguousMatches(t *testing.T) {
-	t.Run("missing", func(t *testing.T) {
-		server := catalogServer(t, `{"success":true,"result":[
-			{"id":"zone-read","name":"Zone Read","scopes":["com.cloudflare.api.account.zone"]}
-		]}`)
-		defer server.Close()
-
-		state := stateWithRuntime(t, testRuntime(t, server.URL, map[string]string{apiTokenSchemaKey: "token-value"}))
-		f := NewPermissionGroupsFunction(state)
-
-		resp := runPermissionFunction(t, f,
-			types.StringValue(zoneScope),
-			permissionStringList("Missing"),
-		)
-
-		requireArgumentError(t, resp, 1, "was not found")
-	})
-
-	t.Run("wrong scope", func(t *testing.T) {
-		server := catalogServer(t, `{"success":true,"result":[
-			{"id":"zone-read","name":"Zone Read","scopes":["com.cloudflare.api.account.zone"]}
-		]}`)
-		defer server.Close()
-
-		state := stateWithRuntime(t, testRuntime(t, server.URL, map[string]string{apiTokenSchemaKey: "token-value"}))
-		f := NewPermissionGroupsFunction(state)
-
-		resp := runPermissionFunction(t, f,
-			types.StringValue(accountScope),
-			permissionStringList("Zone Read"),
-		)
-
-		requireArgumentError(t, resp, 1, "was not found")
-	})
-
-	t.Run("ambiguous", func(t *testing.T) {
-		server := catalogServer(t, `{"success":true,"result":[
-			{"id":"one","name":"DNS Read","scopes":["com.cloudflare.api.account.zone"]},
-			{"id":"two","name":"DNS Read","scopes":["com.cloudflare.api.account.zone"]}
-		]}`)
-		defer server.Close()
-
-		state := stateWithRuntime(t, testRuntime(t, server.URL, map[string]string{apiTokenSchemaKey: "token-value"}))
-		f := NewPermissionGroupsFunction(state)
-
-		resp := runPermissionFunction(t, f,
-			types.StringValue(zoneScope),
-			permissionStringList("DNS Read"),
-		)
-
-		requireArgumentError(t, resp, 1, "ambiguous")
-	})
-}
-
-func TestPermissionGroupsFunctionRejectsInvalidNamesBeforeRequest(t *testing.T) {
-	var requests atomic.Int32
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests.Add(1)
-		_, _ = w.Write([]byte(`{"success":true,"result":[]}`))
-	}))
-	defer server.Close()
-
-	state := stateWithRuntime(t, testRuntime(t, server.URL, map[string]string{apiTokenSchemaKey: "token-value"}))
-	f := NewPermissionGroupsFunction(state)
-
+func TestCollectionElementsAcceptsListsSetsAndTuples(t *testing.T) {
 	tests := []struct {
-		name  string
-		names attr.Value
-		want  string
+		name      string
+		value     attr.Value
+		wantCount int
+		wantOK    bool
 	}{
-		{name: "duplicate", names: permissionStringList("DNS Read", "DNS Read"), want: "duplicate"},
-		{name: "empty name", names: permissionStringList(""), want: "must not be empty"},
-		{name: "null element", names: types.ListValueMust(types.StringType, []attr.Value{
-			types.StringValue("DNS Read"),
-			types.StringNull(),
-		}), want: "element 1 must not be null"},
-		{name: "unknown element", names: types.ListValueMust(types.StringType, []attr.Value{
-			types.StringUnknown(),
-		}), want: "element 0 must be known"},
+		{
+			name:      "list",
+			value:     permissionNames("a", "b"),
+			wantCount: 2,
+			wantOK:    true,
+		},
+		{
+			name:      "tuple",
+			value:     tuplePermissionNames("a", "b"),
+			wantCount: 2,
+			wantOK:    true,
+		},
+		{
+			name:      "set",
+			value:     permissionNameSet("a", "b"),
+			wantCount: 2,
+			wantOK:    true,
+		},
+		{
+			name:      "empty tuple",
+			value:     types.TupleValueMust([]attr.Type{}, []attr.Value{}),
+			wantCount: 0,
+			wantOK:    true,
+		},
+		{
+			name:      "string is not a collection",
+			value:     types.StringValue("not a collection"),
+			wantCount: 0,
+			wantOK:    false,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := runPermissionFunction(t, f, types.StringValue(zoneScope), tc.names)
-			requireArgumentError(t, resp, 1, tc.want)
-		})
-	}
+			elements, ok := collectionElements(tc.value)
 
-	if requests.Load() != 0 {
-		t.Fatalf("invalid names triggered %d API requests, want 0", requests.Load())
-	}
-}
+			if ok != tc.wantOK {
+				t.Fatalf("collectionElements() ok = %t, want %t", ok, tc.wantOK)
+			}
 
-func TestPermissionGroupsFunctionEmptyNamesSkipsRequestAndCredentials(t *testing.T) {
-	var requests atomic.Int32
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests.Add(1)
-		_, _ = w.Write([]byte(`{"success":true,"result":[]}`))
-	}))
-	defer server.Close()
-
-	state := stateWithRuntime(t, testRuntime(t, server.URL, nil))
-	f := NewPermissionGroupsFunction(state)
-
-	resp := runPermissionFunction(t, f, types.StringValue(zoneScope), permissionStringList())
-
-	if resp.Error != nil {
-		t.Fatalf("unexpected function error: %s", resp.Error.Text)
-	}
-
-	ids := resultIDs(t, resp)
-	if len(ids) != 0 {
-		t.Fatalf("ids = %v, want empty", ids)
-	}
-
-	if requests.Load() != 0 {
-		t.Fatalf("empty names triggered %d API requests, want 0", requests.Load())
-	}
-}
-
-func TestPermissionGroupsFunctionRequiresCredentials(t *testing.T) {
-	var requests atomic.Int32
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests.Add(1)
-		_, _ = w.Write([]byte(`{"success":true,"result":[]}`))
-	}))
-	defer server.Close()
-
-	state := stateWithRuntime(t, testRuntime(t, server.URL, nil))
-	f := NewPermissionGroupsFunction(state)
-
-	resp := runPermissionFunction(t, f, types.StringValue(zoneScope), permissionStringList("Zone Read"))
-
-	if resp.Error == nil || resp.Error.FunctionArgument != nil {
-		t.Fatalf("expected a provider function error, got %#v", resp.Error)
-	}
-
-	if !strings.Contains(resp.Error.Text, "credentials") {
-		t.Fatalf("error = %q", resp.Error.Text)
-	}
-
-	if requests.Load() != 0 {
-		t.Fatalf("missing credentials triggered %d API requests, want 0", requests.Load())
-	}
-}
-
-func TestAccountPermissionGroupsFunctionRejectsDotAccountIDsWithoutRequests(t *testing.T) {
-	var requests atomic.Int32
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests.Add(1)
-		_, _ = w.Write([]byte(`{"success":true,"result":[]}`))
-	}))
-	defer server.Close()
-
-	state := stateWithRuntime(t, testRuntime(t, server.URL, map[string]string{apiTokenSchemaKey: "token-value"}))
-	f := NewAccountPermissionGroupsFunction(state)
-
-	for _, accountID := range []string{".", ".."} {
-		t.Run(accountID, func(t *testing.T) {
-			resp := runPermissionFunction(t, f,
-				types.StringValue(accountID),
-				types.StringValue(zoneScope),
-				permissionStringList("Zone Read"),
-			)
-
-			requireArgumentError(t, resp, 0, "account_id")
-		})
-	}
-
-	if requests.Load() != 0 {
-		t.Fatalf("dot account IDs triggered %d API requests, want 0", requests.Load())
-	}
-}
-
-func TestPermissionGroupsFunctionRejectsInvalidScopeSegments(t *testing.T) {
-	f := NewPermissionGroupsFunction(newProviderState("dev", "1.19.0"))
-
-	for _, scope := range []string{
-		"",
-		"account.zone",
-		"com.cloudflare.api.",
-		"com.cloudflare.edge.",
-		"com.cloudflare.api..zone",
-		"com.cloudflare.api.account..zone",
-		"com.cloudflare.api.account.",
-		"com.cloudflare.api.account.zone ",
-		"com.cloudflare.api.account.zone\t",
-		"com.cloudflare.api.account.zone\n",
-		"com.cloudflare.api.account.zone\x00",
-	} {
-		t.Run(scope, func(t *testing.T) {
-			resp := runPermissionFunction(t, f, types.StringValue(scope), permissionStringList())
-			requireArgumentError(t, resp, 0, "scope")
-		})
-	}
-}
-
-func TestPermissionGroupsFunctionAcceptsFutureScopeCharacters(t *testing.T) {
-	f := NewPermissionGroupsFunction(stateWithRuntime(t, testRuntime(t, "https://example.invalid", nil)))
-
-	scope := "com.cloudflare.api.account.zone:group@value%plus+comma,zoné"
-	resp := runPermissionFunction(t, f, types.StringValue(scope), permissionStringList())
-
-	if resp.Error != nil {
-		t.Fatalf("future-valid scope was rejected: %s", resp.Error.Text)
-	}
-
-	if ids := resultIDs(t, resp); len(ids) != 0 {
-		t.Fatalf("ids = %v, want empty", ids)
-	}
-}
-
-func TestPermissionGroupsFunctionRejectsNullAndUnknownArguments(t *testing.T) {
-	name := permissionGroupsFunctionName
-
-	tests := []struct {
-		name  string
-		args  []attr.Value
-		index int64
-		want  string
-	}{
-		{
-			name:  "null scope",
-			args:  []attr.Value{types.StringNull(), permissionStringList("DNS Read")},
-			index: 0,
-			want:  "Argument scope is required",
-		},
-		{
-			name:  "unknown scope",
-			args:  []attr.Value{types.StringUnknown(), permissionStringList("DNS Read")},
-			index: 0,
-			want:  "Argument scope must be known",
-		},
-		{
-			name:  "null names",
-			args:  []attr.Value{types.StringValue(zoneScope), types.ListNull(types.StringType)},
-			index: 1,
-			want:  "Argument names is required",
-		},
-		{
-			name:  "unknown names",
-			args:  []attr.Value{types.StringValue(zoneScope), types.ListUnknown(types.StringType)},
-			index: 1,
-			want:  "Argument names must be known",
-		},
-	}
-
-	f := NewPermissionGroupsFunction(newProviderState("dev", "1.19.0"))
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			resp := runPermissionFunction(t, f, tc.args...)
-			requireArgumentError(t, resp, tc.index, tc.want)
-
-			if !strings.Contains(resp.Error.Text, name) {
-				t.Fatalf("error does not mention function name: %q", resp.Error.Text)
+			if len(elements) != tc.wantCount {
+				t.Fatalf("collectionElements() returned %d elements, want %d", len(elements), tc.wantCount)
 			}
 		})
 	}
 }
 
-func TestAccountPermissionGroupsFunctionRejectsNullAndUnknownAccountID(t *testing.T) {
-	f := NewAccountPermissionGroupsFunction(newProviderState("dev", "1.19.0"))
+func TestPermissionGroupsFunctionAcceptsPlainTupleCatalog(t *testing.T) {
+	entry := permissionEntryWithScopes(
+		"dns-write",
+		"DNS Write",
+		tuplePermissionNames(testAccountScope, testZoneScope),
+	)
+	catalog := catalogWithResult(types.TupleValueMust(
+		[]attr.Type{entry.Type(context.Background())},
+		[]attr.Value{entry},
+	))
+
+	resp := runPermissionGroupsFunction(t, types.DynamicValue(catalog), permissionRequests(map[string]attr.Value{
+		testZoneScope: permissionNames("DNS Write"),
+	}))
+
+	ids := permissionResultIDs(t, resp)
+	if len(ids) != 1 || ids[0] != "dns-write" {
+		t.Fatalf("ids = %v", ids)
+	}
+}
+
+func TestPermissionGroupsFunctionAcceptsSetCatalog(t *testing.T) {
+	entry := permissionEntryWithScopes(
+		"dns-write",
+		"DNS Write",
+		permissionNameSet(testZoneScope),
+	)
+	catalog := catalogWithResult(types.SetValueMust(
+		entry.Type(context.Background()),
+		[]attr.Value{entry},
+	))
+
+	resp := runPermissionGroupsFunction(t, types.DynamicValue(catalog), permissionRequests(map[string]attr.Value{
+		testZoneScope: permissionNames("DNS Write"),
+	}))
+
+	ids := permissionResultIDs(t, resp)
+	if len(ids) != 1 || ids[0] != "dns-write" {
+		t.Fatalf("ids = %v", ids)
+	}
+}
+
+func TestPermissionGroupsFunctionAcceptsEmptyTupleCatalog(t *testing.T) {
+	catalog := catalogWithResult(types.TupleValueMust([]attr.Type{}, []attr.Value{}))
+
+	resp := runPermissionGroupsFunction(t, types.DynamicValue(catalog), permissionRequests(map[string]attr.Value{}))
+
+	ids := permissionResultIDs(t, resp)
+	if len(ids) != 0 {
+		t.Fatalf("ids = %v, want empty", ids)
+	}
+}
+
+func TestPermissionGroupsFunctionAcceptsJSONDecodeShape(t *testing.T) {
+	// jsondecode produces tuples for JSON arrays and objects for JSON
+	// objects. Top-level and entry fields the function does not consume stay
+	// ignored, even when unknown.
+	scopes := tuplePermissionNames(testZoneScope)
+	entryType := types.ObjectType{AttrTypes: map[string]attr.Type{
+		"id":            types.StringType,
+		"name":          types.StringType,
+		"scopes":        scopes.Type(context.Background()),
+		"category":      types.StringType,
+		"is_selectable": types.BoolType,
+	}}
+	entry := types.ObjectValueMust(entryType.AttrTypes, map[string]attr.Value{
+		"id":            types.StringValue("dns-write"),
+		"name":          types.StringValue("DNS Write"),
+		"scopes":        scopes,
+		"category":      types.StringUnknown(),
+		"is_selectable": types.BoolUnknown(),
+	})
+	result := types.TupleValueMust([]attr.Type{entryType}, []attr.Value{entry})
+	catalog := catalogObjectWithAttributeTypes(map[string]attr.Type{
+		"name":      types.StringType,
+		"scope":     types.StringType,
+		"max_items": types.Int64Type,
+		"result":    result.Type(context.Background()),
+	}, map[string]attr.Value{
+		"name":      types.StringUnknown(),
+		"scope":     types.StringUnknown(),
+		"max_items": types.Int64Unknown(),
+		"result":    result,
+	})
+
+	resp := runPermissionGroupsFunction(t, types.DynamicValue(catalog), permissionRequests(map[string]attr.Value{
+		testZoneScope: permissionNames("DNS Write"),
+	}))
+
+	ids := permissionResultIDs(t, resp)
+	if len(ids) != 1 || ids[0] != "dns-write" {
+		t.Fatalf("ids = %v", ids)
+	}
+}
+
+func TestPermissionGroupsFunctionRejectsStrictRequestErrors(t *testing.T) {
+	catalog := officialPermissionCatalog(
+		officialPermissionEntry("zone-read", "Zone Read", testZoneScope),
+		officialPermissionEntry("dns-write", "DNS Write", testZoneScope),
+	)
 
 	tests := []struct {
-		name  string
-		value types.String
-		want  string
+		name     string
+		requests types.Map
+		want     string
 	}{
-		{name: "null", value: types.StringNull(), want: "Argument account_id is required"},
-		{name: "unknown", value: types.StringUnknown(), want: "Argument account_id must be known"},
-		{name: "empty", value: types.StringValue(""), want: "must not be empty"},
+		{
+			name: "missing name",
+			requests: permissionRequests(map[string]attr.Value{
+				testZoneScope: permissionNames("Missing"),
+			}),
+			want: "was not found",
+		},
+		{
+			name: "wrong scope",
+			requests: permissionRequests(map[string]attr.Value{
+				testAccountScope: permissionNames("Zone Read"),
+			}),
+			want: "was not found",
+		},
+		{
+			name: "case sensitive",
+			requests: permissionRequests(map[string]attr.Value{
+				testZoneScope: permissionNames("zone read"),
+			}),
+			want: "was not found",
+		},
+		{
+			name: "empty name",
+			requests: permissionRequests(map[string]attr.Value{
+				testZoneScope: permissionNames(""),
+			}),
+			want: "must not be empty",
+		},
+		{
+			name: "duplicate name in same scope",
+			requests: permissionRequests(map[string]attr.Value{
+				testZoneScope: permissionNames("DNS Write", "DNS Write"),
+			}),
+			want: "duplicate",
+		},
+		{
+			name: "invalid scope key",
+			requests: permissionRequests(map[string]attr.Value{
+				"account.zone": permissionNames("DNS Write"),
+			}),
+			want: "scope",
+		},
+		{
+			name: "null names list",
+			requests: permissionRequests(map[string]attr.Value{
+				testZoneScope: types.ListNull(types.StringType),
+			}),
+			want: "must not be null",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := runPermissionFunction(t, f,
-				tc.value,
-				types.StringValue(zoneScope),
-				permissionStringList("Zone Read"),
-			)
-			requireArgumentError(t, resp, 0, tc.want)
+			resp := runPermissionGroupsFunction(t, types.DynamicValue(catalog), tc.requests)
+			requirePermissionArgumentError(t, resp, 1, tc.want)
 		})
 	}
 }
 
-func TestPermissionGroupsFunctionCatalogIsReusedAcrossCalls(t *testing.T) {
-	var requests atomic.Int32
+func TestPermissionGroupsFunctionRejectsAmbiguousCatalogEntry(t *testing.T) {
+	catalog := officialPermissionCatalog(
+		officialPermissionEntry("one", "DNS Write", testZoneScope),
+		officialPermissionEntry("two", "DNS Write", testZoneScope),
+	)
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests.Add(1)
-		_, _ = w.Write([]byte(`{"success":true,"result":[
-			{"id":"zone-read","name":"Zone Read","scopes":["com.cloudflare.api.account.zone"]},
-			{"id":"dns-read","name":"DNS Read","scopes":["com.cloudflare.edge.r2.bucket"]}
-		]}`))
+	resp := runPermissionGroupsFunction(t, types.DynamicValue(catalog), permissionRequests(map[string]attr.Value{
+		testZoneScope: permissionNames("DNS Write"),
 	}))
-	defer server.Close()
 
-	state := stateWithRuntime(t, testRuntime(t, server.URL, map[string]string{apiTokenSchemaKey: "token-value"}))
-	f := NewPermissionGroupsFunction(state)
+	requirePermissionArgumentError(t, resp, 1, "ambiguous")
+}
 
-	first := runPermissionFunction(t, f, types.StringValue(zoneScope), permissionStringList("Zone Read"))
-	resultIDs(t, first)
+func TestPermissionGroupsFunctionRejectsCatalogStructureErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		catalog attr.Value
+		want    string
+	}{
+		{
+			name:    "catalog is not an object",
+			catalog: types.StringValue("not a catalog"),
+			want:    "must be an object",
+		},
+		{
+			name: "missing result",
+			catalog: catalogObjectWithAttributeTypes(map[string]attr.Type{
+				"name": types.StringType,
+			}, map[string]attr.Value{
+				"name": types.StringValue("catalog"),
+			}),
+			want: "must contain a result attribute",
+		},
+		{
+			name:    "null result",
+			catalog: catalogWithResult(types.ListNull(testCatalogEntryType)),
+			want:    "result must not be null",
+		},
+		{
+			name:    "result is not a collection",
+			catalog: catalogWithResult(types.StringValue("not a collection")),
+			want:    "result must be a list, set or tuple",
+		},
+		{
+			name: "result element is not an object",
+			catalog: catalogWithResult(types.ListValueMust(types.StringType, []attr.Value{
+				types.StringValue("not an entry"),
+			})),
+			want: "result element 0 must be an object",
+		},
+		{
+			name: "result element is null",
+			catalog: catalogWithResult(types.ListValueMust(testMinimalEntryType, []attr.Value{
+				types.ObjectNull(testMinimalEntryType.AttrTypes),
+			})),
+			want: "result element 0 must not be null",
+		},
+		{
+			name: "entry missing id",
+			catalog: catalogWithResult(permissionObjectList(permissionCatalogEntryObject(map[string]attr.Value{
+				"name":   types.StringValue("DNS Write"),
+				"scopes": permissionNames(testZoneScope),
+			}))),
+			want: "must contain id",
+		},
+		{
+			name: "entry null id",
+			catalog: catalogWithResult(permissionObjectList(permissionCatalogEntryObject(map[string]attr.Value{
+				"id":     types.StringNull(),
+				"name":   types.StringValue("DNS Write"),
+				"scopes": permissionNames(testZoneScope),
+			}))),
+			want: "id must not be null",
+		},
+		{
+			name: "entry missing name",
+			catalog: catalogWithResult(permissionObjectList(permissionCatalogEntryObject(map[string]attr.Value{
+				"id":     types.StringValue("dns-write"),
+				"scopes": permissionNames(testZoneScope),
+			}))),
+			want: "must contain name",
+		},
+		{
+			name: "entry missing scopes",
+			catalog: catalogWithResult(permissionObjectList(permissionCatalogEntryObject(map[string]attr.Value{
+				"id":   types.StringValue("dns-write"),
+				"name": types.StringValue("DNS Write"),
+			}))),
+			want: "must contain scopes",
+		},
+		{
+			name: "entry null scopes",
+			catalog: catalogWithResult(permissionObjectList(permissionCatalogEntryObject(map[string]attr.Value{
+				"id":     types.StringValue("dns-write"),
+				"name":   types.StringValue("DNS Write"),
+				"scopes": types.ListNull(types.StringType),
+			}))),
+			want: "scopes must not be null",
+		},
+		{
+			name: "entry scopes not a collection",
+			catalog: catalogWithResult(permissionObjectList(permissionCatalogEntryObject(map[string]attr.Value{
+				"id":     types.StringValue("dns-write"),
+				"name":   types.StringValue("DNS Write"),
+				"scopes": types.StringValue("not a collection"),
+			}))),
+			want: "scopes must be a list, set or tuple",
+		},
+		{
+			name: "entry scopes element null",
+			catalog: catalogWithResult(permissionObjectList(permissionCatalogEntryObject(map[string]attr.Value{
+				"id":     types.StringValue("dns-write"),
+				"name":   types.StringValue("DNS Write"),
+				"scopes": types.ListValueMust(types.StringType, []attr.Value{types.StringNull()}),
+			}))),
+			want: "scopes element 0 must not be null",
+		},
+		{
+			name: "entry scopes element not a string",
+			catalog: catalogWithResult(permissionObjectList(permissionCatalogEntryObject(map[string]attr.Value{
+				"id":     types.StringValue("dns-write"),
+				"name":   types.StringValue("DNS Write"),
+				"scopes": types.ListValueMust(types.Int64Type, []attr.Value{types.Int64Value(1)}),
+			}))),
+			want: "scopes element 0 must be a string",
+		},
+	}
 
-	second := runPermissionFunction(t, f, types.StringValue(r2Scope), permissionStringList("DNS Read"))
-	resultIDs(t, second)
-
-	if requests.Load() != 1 {
-		t.Fatalf("requests = %d, want 1", requests.Load())
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := runPermissionGroupsFunction(t, types.DynamicValue(tc.catalog), permissionRequests(map[string]attr.Value{}))
+			requirePermissionArgumentError(t, resp, 0, tc.want)
+		})
 	}
 }
 
-func TestPermissionGroupsFunctionRedactsAPIErrors(t *testing.T) {
-	const secret = "function-secret-token"
-	const body = "response body containing function-secret-token"
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(body))
-	}))
-	defer server.Close()
-
-	state := stateWithRuntime(t, testRuntime(t, server.URL, map[string]string{apiTokenSchemaKey: secret}))
-	f := NewPermissionGroupsFunction(state)
-
-	resp := runPermissionFunction(t, f, types.StringValue(zoneScope), permissionStringList("Zone Read"))
-
-	if resp.Error == nil {
-		t.Fatal("expected a function error")
+func TestPermissionGroupsFunctionErrorsUseTerraformTypeNames(t *testing.T) {
+	tests := []struct {
+		name     string
+		catalog  attr.Value
+		requests types.Map
+		wantType string
+	}{
+		{
+			name:     "catalog is a string",
+			catalog:  types.StringValue("not a catalog"),
+			requests: permissionRequests(map[string]attr.Value{}),
+			wantType: "got string",
+		},
+		{
+			name:     "result is a string",
+			catalog:  catalogWithResult(types.StringValue("not a collection")),
+			requests: permissionRequests(map[string]attr.Value{}),
+			wantType: "got string",
+		},
+		{
+			name: "result element is a string",
+			catalog: catalogWithResult(types.ListValueMust(types.StringType, []attr.Value{
+				types.StringValue("not an entry"),
+			})),
+			requests: permissionRequests(map[string]attr.Value{}),
+			wantType: "got string",
+		},
+		{
+			name: "scopes is a string",
+			catalog: catalogWithResult(permissionObjectList(permissionCatalogEntryObject(map[string]attr.Value{
+				"id":     types.StringValue("dns-write"),
+				"name":   types.StringValue("DNS Write"),
+				"scopes": types.StringValue("not a collection"),
+			}))),
+			requests: permissionRequests(map[string]attr.Value{}),
+			wantType: "got string",
+		},
+		{
+			name: "scopes element is a bool",
+			catalog: catalogWithResult(permissionObjectList(permissionCatalogEntryObject(map[string]attr.Value{
+				"id":     types.StringValue("dns-write"),
+				"name":   types.StringValue("DNS Write"),
+				"scopes": types.ListValueMust(types.BoolType, []attr.Value{types.BoolValue(true)}),
+			}))),
+			requests: permissionRequests(map[string]attr.Value{}),
+			wantType: "got bool",
+		},
+		{
+			name: "entry id is a number",
+			catalog: catalogWithResult(permissionObjectList(permissionCatalogEntryObject(map[string]attr.Value{
+				"id":     types.Int64Value(1),
+				"name":   types.StringValue("DNS Write"),
+				"scopes": permissionNames(testZoneScope),
+			}))),
+			requests: permissionRequests(map[string]attr.Value{}),
+			wantType: "got number",
+		},
+		{
+			name:    "request value is a string",
+			catalog: types.DynamicValue(officialPermissionCatalog()),
+			requests: types.MapValueMust(types.StringType, map[string]attr.Value{
+				testZoneScope: types.StringValue("DNS Write"),
+			}),
+			wantType: "got string",
+		},
+		{
+			name:    "request element is a bool",
+			catalog: types.DynamicValue(officialPermissionCatalog()),
+			requests: types.MapValueMust(types.ListType{ElemType: types.BoolType}, map[string]attr.Value{
+				testZoneScope: types.ListValueMust(types.BoolType, []attr.Value{types.BoolValue(true)}),
+			}),
+			wantType: "got bool",
+		},
 	}
 
-	for _, forbidden := range []string{secret, body, "Forbidden"} {
-		if strings.Contains(resp.Error.Text, forbidden) {
-			t.Fatalf("function error leaked %q: %q", forbidden, resp.Error.Text)
-		}
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := runPermissionGroupsFunction(t, tc.catalog, tc.requests)
 
-	if !strings.Contains(resp.Error.Text, "status 403") {
-		t.Fatalf("function error does not contain the numeric status: %q", resp.Error.Text)
+			if resp.Error == nil {
+				t.Fatal("expected a function error")
+			}
+
+			if strings.Contains(resp.Error.Text, "basetypes") {
+				t.Fatalf("error exposes a basetypes type: %q", resp.Error.Text)
+			}
+
+			if !strings.Contains(resp.Error.Text, tc.wantType) {
+				t.Fatalf("error = %q, want it to contain %q", resp.Error.Text, tc.wantType)
+			}
+		})
 	}
 }
 
-func TestPermissionGroupResultUsesObjectShape(t *testing.T) {
-	server := catalogServer(t, `{"success":true,"result":[
-		{"id":"zone-read","name":"Zone Read","scopes":["com.cloudflare.api.account.zone"]}
-	]}`)
-	defer server.Close()
+func TestPermissionGroupsFunctionEmptyInputsReturnEmptyList(t *testing.T) {
+	catalog := officialPermissionCatalog(
+		officialPermissionEntry("dns-write", "DNS Write", testZoneScope),
+	)
 
-	state := stateWithRuntime(t, testRuntime(t, server.URL, map[string]string{apiTokenSchemaKey: "token-value"}))
-	f := NewPermissionGroupsFunction(state)
-
-	resp := runPermissionFunction(t, f, types.StringValue(zoneScope), permissionStringList("Zone Read"))
-	if resp.Error != nil {
-		t.Fatalf("unexpected function error: %s", resp.Error.Text)
+	tests := []struct {
+		name     string
+		requests types.Map
+	}{
+		{
+			name:     "empty map",
+			requests: permissionRequests(map[string]attr.Value{}),
+		},
+		{
+			name: "empty names list",
+			requests: permissionRequests(map[string]attr.Value{
+				testZoneScope: permissionNames(),
+			}),
+		},
+		{
+			name: "some scopes empty",
+			requests: permissionRequests(map[string]attr.Value{
+				testAccountScope: permissionNames(),
+				testZoneScope:    permissionNames("DNS Write"),
+			}),
+		},
 	}
 
-	list, ok := resp.Result.Value().(types.List)
-	if !ok {
-		t.Fatalf("result type = %T", resp.Result.Value())
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := runPermissionGroupsFunction(t, types.DynamicValue(catalog), tc.requests)
+			ids := permissionResultIDs(t, resp)
 
-	elements := list.Elements()
-	if len(elements) != 1 {
-		t.Fatalf("result elements = %d", len(elements))
-	}
+			if tc.name == "some scopes empty" {
+				if len(ids) != 1 || ids[0] != "dns-write" {
+					t.Fatalf("ids = %v", ids)
+				}
 
-	object, ok := elements[0].(types.Object)
-	if !ok {
-		t.Fatalf("result element type = %T", elements[0])
-	}
+				return
+			}
 
-	attributes := object.Attributes()
-	if len(attributes) != 1 {
-		t.Fatalf("object attributes = %v", attributes)
-	}
-
-	if attributes["id"] != types.StringValue("zone-read") {
-		t.Fatalf("id attribute = %#v", attributes["id"])
+			if len(ids) != 0 {
+				t.Fatalf("ids = %v, want empty", ids)
+			}
+		})
 	}
 }
 
-func runPermissionFunction(t *testing.T, f function.Function, args ...attr.Value) *function.RunResponse {
+func TestPermissionGroupsFunctionNullArguments(t *testing.T) {
+	tests := []struct {
+		name     string
+		catalog  attr.Value
+		requests types.Map
+		index    int64
+		want     string
+	}{
+		{
+			name:     "null catalog",
+			catalog:  types.DynamicNull(),
+			requests: permissionRequests(map[string]attr.Value{}),
+			index:    0,
+			want:     "catalog is required",
+		},
+		{
+			name:     "typed null catalog",
+			catalog:  types.DynamicValue(types.ObjectNull(testCatalogAttrTypes)),
+			requests: permissionRequests(map[string]attr.Value{}),
+			index:    0,
+			want:     "catalog is required",
+		},
+		{
+			name:     "null requests",
+			catalog:  types.DynamicValue(officialPermissionCatalog()),
+			requests: types.MapNull(permissionGroupNamesType),
+			index:    1,
+			want:     "requests is required",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := runPermissionGroupsFunction(t, tc.catalog, tc.requests)
+			requirePermissionArgumentError(t, resp, tc.index, tc.want)
+		})
+	}
+}
+
+func TestPermissionGroupsFunctionUnknownValuesReturnTypedUnknownList(t *testing.T) {
+	unknownCatalogEntry := permissionCatalogEntryObjectWithAttributeTypes(
+		map[string]attr.Type{
+			"id":     types.StringType,
+			"name":   types.StringType,
+			"scopes": types.ListType{ElemType: types.StringType},
+		},
+		map[string]attr.Value{
+			"id":     types.StringUnknown(),
+			"name":   types.StringValue("DNS Write"),
+			"scopes": permissionNames(testZoneScope),
+		},
+	)
+	unknownNameEntry := permissionCatalogEntryObjectWithAttributeTypes(
+		map[string]attr.Type{
+			"id":     types.StringType,
+			"name":   types.StringType,
+			"scopes": types.ListType{ElemType: types.StringType},
+		},
+		map[string]attr.Value{
+			"id":     types.StringValue("dns-write"),
+			"name":   types.StringUnknown(),
+			"scopes": permissionNames(testZoneScope),
+		},
+	)
+	unknownScopesEntry := permissionCatalogEntryObjectWithAttributeTypes(
+		map[string]attr.Type{
+			"id":     types.StringType,
+			"name":   types.StringType,
+			"scopes": types.ListType{ElemType: types.StringType},
+		},
+		map[string]attr.Value{
+			"id":     types.StringValue("dns-write"),
+			"name":   types.StringValue("DNS Write"),
+			"scopes": types.ListUnknown(types.StringType),
+		},
+	)
+	unknownScopeElementEntry := permissionCatalogEntryObjectWithAttributeTypes(
+		map[string]attr.Type{
+			"id":     types.StringType,
+			"name":   types.StringType,
+			"scopes": types.ListType{ElemType: types.StringType},
+		},
+		map[string]attr.Value{
+			"id":     types.StringValue("dns-write"),
+			"name":   types.StringValue("DNS Write"),
+			"scopes": types.ListValueMust(types.StringType, []attr.Value{types.StringUnknown()}),
+		},
+	)
+
+	tests := []struct {
+		name     string
+		catalog  attr.Value
+		requests types.Map
+	}{
+		{
+			name:     "unknown catalog",
+			catalog:  types.DynamicUnknown(),
+			requests: permissionRequests(map[string]attr.Value{}),
+		},
+		{
+			name:     "unknown catalog object",
+			catalog:  types.DynamicValue(types.ObjectUnknown(testCatalogAttrTypes)),
+			requests: permissionRequests(map[string]attr.Value{}),
+		},
+		{
+			name:     "unknown result",
+			catalog:  types.DynamicValue(catalogWithResult(types.ListUnknown(testCatalogEntryType))),
+			requests: permissionRequests(map[string]attr.Value{}),
+		},
+		{
+			name: "unknown entry object",
+			catalog: types.DynamicValue(catalogWithResult(types.ListValueMust(testMinimalEntryType, []attr.Value{
+				types.ObjectUnknown(testMinimalEntryType.AttrTypes),
+			}))),
+			requests: permissionRequests(map[string]attr.Value{}),
+		},
+		{
+			name:     "unknown entry id",
+			catalog:  types.DynamicValue(catalogWithResult(permissionEntryList(unknownCatalogEntry))),
+			requests: permissionRequests(map[string]attr.Value{}),
+		},
+		{
+			name:     "unknown entry name",
+			catalog:  types.DynamicValue(catalogWithResult(permissionEntryList(unknownNameEntry))),
+			requests: permissionRequests(map[string]attr.Value{}),
+		},
+		{
+			name:     "unknown entry scopes",
+			catalog:  types.DynamicValue(catalogWithResult(permissionEntryList(unknownScopesEntry))),
+			requests: permissionRequests(map[string]attr.Value{}),
+		},
+		{
+			name:     "unknown entry scope element",
+			catalog:  types.DynamicValue(catalogWithResult(permissionEntryList(unknownScopeElementEntry))),
+			requests: permissionRequests(map[string]attr.Value{}),
+		},
+		{
+			name:     "unknown requests",
+			catalog:  types.DynamicValue(officialPermissionCatalog()),
+			requests: types.MapUnknown(permissionGroupNamesType),
+		},
+		{
+			name:    "unknown names list",
+			catalog: types.DynamicValue(officialPermissionCatalog()),
+			requests: permissionRequests(map[string]attr.Value{
+				testZoneScope: types.ListUnknown(types.StringType),
+			}),
+		},
+		{
+			name:    "unknown name element",
+			catalog: types.DynamicValue(officialPermissionCatalog()),
+			requests: permissionRequests(map[string]attr.Value{
+				testZoneScope: types.ListValueMust(types.StringType, []attr.Value{types.StringUnknown()}),
+			}),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := runPermissionGroupsFunction(t, tc.catalog, tc.requests)
+			requireUnknownPermissionResult(t, resp)
+		})
+	}
+}
+
+func runPermissionGroupsFunction(t *testing.T, args ...attr.Value) *function.RunResponse {
 	t.Helper()
 
 	resp := &function.RunResponse{
 		Result: function.NewResultData(types.ListNull(permissionGroupObjectType)),
 	}
 
-	f.Run(context.Background(), function.RunRequest{
+	NewPermissionGroupsFunction().Run(context.Background(), function.RunRequest{
 		Arguments: function.NewArgumentsData(args),
 	}, resp)
 
 	return resp
 }
 
-func permissionStringList(values ...string) types.List {
+func officialPermissionCatalog(entries ...types.Object) types.Object {
+	elements := make([]attr.Value, len(entries))
+	for index, entry := range entries {
+		elements[index] = entry
+	}
+
+	return catalogObjectWithAttributeTypes(testCatalogAttrTypes, map[string]attr.Value{
+		"max_items": types.Int64Value(1000),
+		"name":      types.StringNull(),
+		"result":    types.ListValueMust(testCatalogEntryType, elements),
+		"scope":     types.StringNull(),
+	})
+}
+
+func officialPermissionEntry(id, name string, scopes ...string) types.Object {
+	return permissionCatalogEntryObjectWithAttributeTypes(testCatalogEntryType.AttrTypes, map[string]attr.Value{
+		"category":      types.StringValue("developer_platform"),
+		"id":            types.StringValue(id),
+		"is_selectable": types.BoolValue(true),
+		"name":          types.StringValue(name),
+		"scopes":        permissionNames(scopes...),
+	})
+}
+
+func permissionCatalogEntryObject(attributes map[string]attr.Value) types.Object {
+	return permissionCatalogEntryObjectWithAttributeTypes(attributeTypes(attributes), attributes)
+}
+
+func permissionCatalogEntryObjectWithAttributeTypes(
+	attributeTypes map[string]attr.Type,
+	attributes map[string]attr.Value,
+) types.Object {
+	return types.ObjectValueMust(attributeTypes, attributes)
+}
+
+func permissionObjectList(entries ...types.Object) types.List {
+	elements := make([]attr.Value, len(entries))
+	for index, entry := range entries {
+		elements[index] = entry
+	}
+
+	if len(entries) == 0 {
+		return types.ListValueMust(testMinimalEntryType, elements)
+	}
+
+	elementType := types.ObjectType{AttrTypes: attributeTypes(entries[0].Attributes())}
+
+	return types.ListValueMust(elementType, elements)
+}
+
+func permissionEntryList(entries ...types.Object) types.List {
+	return permissionObjectList(entries...)
+}
+
+func catalogWithResult(result attr.Value) types.Object {
+	return catalogObjectWithAttributeTypes(map[string]attr.Type{
+		"result": result.Type(context.Background()),
+	}, map[string]attr.Value{
+		"result": result,
+	})
+}
+
+func catalogObjectWithAttributeTypes(
+	attributeTypes map[string]attr.Type,
+	attributes map[string]attr.Value,
+) types.Object {
+	return types.ObjectValueMust(attributeTypes, attributes)
+}
+
+func attributeTypes(attributes map[string]attr.Value) map[string]attr.Type {
+	typesByAttribute := make(map[string]attr.Type, len(attributes))
+	for name, value := range attributes {
+		typesByAttribute[name] = value.Type(context.Background())
+	}
+
+	return typesByAttribute
+}
+
+func permissionRequests(values map[string]attr.Value) types.Map {
+	return types.MapValueMust(permissionGroupNamesType, values)
+}
+
+func permissionNames(values ...string) types.List {
 	elements := make([]attr.Value, len(values))
 	for index, value := range values {
 		elements[index] = types.StringValue(value)
@@ -595,7 +968,41 @@ func permissionStringList(values ...string) types.List {
 	return types.ListValueMust(types.StringType, elements)
 }
 
-func resultIDs(t *testing.T, resp *function.RunResponse) []string {
+func tuplePermissionNames(values ...string) types.Tuple {
+	elements := make([]attr.Value, len(values))
+	elementTypes := make([]attr.Type, len(values))
+	for index, value := range values {
+		elements[index] = types.StringValue(value)
+		elementTypes[index] = types.StringType
+	}
+
+	return types.TupleValueMust(elementTypes, elements)
+}
+
+func permissionNameSet(values ...string) types.Set {
+	elements := make([]attr.Value, len(values))
+	for index, value := range values {
+		elements[index] = types.StringValue(value)
+	}
+
+	return types.SetValueMust(types.StringType, elements)
+}
+
+func permissionEntryWithScopes(id, name string, scopes attr.Value) types.Object {
+	attributeTypes := map[string]attr.Type{
+		"id":     types.StringType,
+		"name":   types.StringType,
+		"scopes": scopes.Type(context.Background()),
+	}
+
+	return types.ObjectValueMust(attributeTypes, map[string]attr.Value{
+		"id":     types.StringValue(id),
+		"name":   types.StringValue(name),
+		"scopes": scopes,
+	})
+}
+
+func permissionResultIDs(t *testing.T, resp *function.RunResponse) []string {
 	t.Helper()
 
 	if resp.Error != nil {
@@ -607,7 +1014,12 @@ func resultIDs(t *testing.T, resp *function.RunResponse) []string {
 		t.Fatalf("result type = %T", resp.Result.Value())
 	}
 
+	if list.IsNull() || list.IsUnknown() {
+		t.Fatalf("result is not a known list: %s", list.String())
+	}
+
 	ids := make([]string, 0, len(list.Elements()))
+
 	for _, element := range list.Elements() {
 		object, ok := element.(types.Object)
 		if !ok {
@@ -625,7 +1037,28 @@ func resultIDs(t *testing.T, resp *function.RunResponse) []string {
 	return ids
 }
 
-func requireArgumentError(t *testing.T, resp *function.RunResponse, index int64, want string) {
+func requireUnknownPermissionResult(t *testing.T, resp *function.RunResponse) {
+	t.Helper()
+
+	if resp.Error != nil {
+		t.Fatalf("unexpected function error: %s", resp.Error.Text)
+	}
+
+	list, ok := resp.Result.Value().(types.List)
+	if !ok {
+		t.Fatalf("result type = %T", resp.Result.Value())
+	}
+
+	if !list.IsUnknown() {
+		t.Fatalf("result is not unknown: %s", list.String())
+	}
+
+	if !list.ElementType(context.Background()).Equal(permissionGroupObjectType) {
+		t.Fatalf("unknown result element type = %v", list.ElementType(context.Background()))
+	}
+}
+
+func requirePermissionArgumentError(t *testing.T, resp *function.RunResponse, index int64, want string) {
 	t.Helper()
 
 	if resp.Error == nil {
@@ -636,6 +1069,10 @@ func requireArgumentError(t *testing.T, resp *function.RunResponse, index int64,
 		t.Fatalf("error has no argument index: %q", resp.Error.Text)
 	}
 
+	if strings.Contains(resp.Error.Text, "basetypes") {
+		t.Fatalf("error exposes a basetypes type: %q", resp.Error.Text)
+	}
+
 	if *resp.Error.FunctionArgument != index {
 		t.Fatalf("argument index = %d, want %d (%q)", *resp.Error.FunctionArgument, index, resp.Error.Text)
 	}
@@ -643,21 +1080,4 @@ func requireArgumentError(t *testing.T, resp *function.RunResponse, index int64,
 	if !strings.Contains(resp.Error.Text, want) {
 		t.Fatalf("error = %q, want it to contain %q", resp.Error.Text, want)
 	}
-}
-
-func stateWithRuntime(t *testing.T, runtime *providerRuntime) *providerState {
-	t.Helper()
-
-	state := newProviderState("dev", "1.19.0")
-	state.setRuntime(runtime)
-
-	return state
-}
-
-func catalogServer(t *testing.T, body string) *httptest.Server {
-	t.Helper()
-
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(body))
-	}))
 }

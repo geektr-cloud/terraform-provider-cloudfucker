@@ -17,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/function"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 func TestCIDRFunctionsMetadataAndDefinition(t *testing.T) {
@@ -25,8 +26,8 @@ func TestCIDRFunctionsMetadataAndDefinition(t *testing.T) {
 		fn   function.Function
 		want string
 	}{
-		{name: "ipv4", fn: NewIPv4CIDRsFunction(newProviderState("dev", "1.19.0")), want: ipv4CIDRsFunctionName},
-		{name: "ipv6", fn: NewIPv6CIDRsFunction(newProviderState("dev", "1.19.0")), want: ipv6CIDRsFunctionName},
+		{name: "ipv4", fn: NewIPv4CIDRsFunction(newProviderState()), want: ipv4CIDRsFunctionName},
+		{name: "ipv6", fn: NewIPv6CIDRsFunction(newProviderState()), want: ipv6CIDRsFunctionName},
 	}
 
 	for _, tc := range tests {
@@ -145,12 +146,7 @@ func TestCIDRFetchSendsNoCredentialsAndNoStoreHeaders(t *testing.T) {
 	}))
 	defer server.Close()
 
-	runtime := testRuntime(t, "https://api.example.invalid/client/v4", map[string]string{
-		apiTokenSchemaKey:          "secret-token",
-		apiKeySchemaKey:            "secret-key",
-		emailSchemaKey:             "user@example.com",
-		apiUserServiceKeySchemaKey: "secret-service-key",
-	})
+	runtime := newProviderRuntime()
 	runtime.publicRanges = testPublicRangesClient(map[ipFamily]string{ipFamilyIPv4: server.URL})
 
 	prefixes, err := runtime.publicCIDRs(context.Background(), ipFamilyIPv4)
@@ -194,13 +190,12 @@ func TestCIDRFunctionsUseFamilyEndpoints(t *testing.T) {
 	}))
 	defer ipv6Server.Close()
 
-	// Public CIDR functions must work without any Cloudflare credentials.
-	runtime := testRuntime(t, "https://api.example.invalid/", nil)
+	runtime := newProviderRuntime()
 	runtime.publicRanges = testPublicRangesClient(map[ipFamily]string{
 		ipFamilyIPv4: ipv4Server.URL,
 		ipFamilyIPv6: ipv6Server.URL,
 	})
-	state := stateWithRuntime(t, runtime)
+	state := stateWithPublicCIDRRuntime(runtime)
 
 	ipv4Resp := runCIDRFunction(t, NewIPv4CIDRsFunction(state))
 	if got := cidrResult(t, ipv4Resp); !reflect.DeepEqual(got, []string{"173.245.48.0/20"}) {
@@ -213,10 +208,8 @@ func TestCIDRFunctionsUseFamilyEndpoints(t *testing.T) {
 	}
 }
 
-func TestCIDRDefaultEndpointsIgnoreBaseURL(t *testing.T) {
-	runtime := testRuntime(t, "https://api.override.example.invalid/client/v4", map[string]string{
-		apiTokenSchemaKey: "token-value",
-	})
+func TestCIDRDefaultEndpoints(t *testing.T) {
+	runtime := newProviderRuntime()
 
 	if got := runtime.publicRanges.endpoints[ipFamilyIPv4]; got != publicIPv4RangesURL {
 		t.Fatalf("ipv4 endpoint = %q, want %q", got, publicIPv4RangesURL)
@@ -256,7 +249,7 @@ func TestPublicRangesHTTPClientDisablesRedirectsAndSetsTimeout(t *testing.T) {
 	}))
 	defer redirect.Close()
 
-	runtime := testRuntime(t, "https://api.example.invalid/", nil)
+	runtime := newProviderRuntime()
 	runtime.publicRanges = &publicRangesClient{
 		endpoints:  map[ipFamily]string{ipFamilyIPv4: redirect.URL},
 		httpClient: newPublicRangesHTTPClient(),
@@ -280,7 +273,7 @@ func TestPublicRangesTimeoutAndSizeLimits(t *testing.T) {
 		}))
 		defer server.Close()
 
-		runtime := testRuntime(t, "https://api.example.invalid/", nil)
+		runtime := newProviderRuntime()
 		runtime.publicRanges = &publicRangesClient{
 			endpoints:  map[ipFamily]string{ipFamilyIPv4: server.URL},
 			httpClient: newPublicRangesHTTPClient(),
@@ -299,7 +292,7 @@ func TestPublicRangesTimeoutAndSizeLimits(t *testing.T) {
 		}))
 		defer server.Close()
 
-		runtime := testRuntime(t, "https://api.example.invalid/", nil)
+		runtime := newProviderRuntime()
 		runtime.publicRanges = testPublicRangesClient(map[ipFamily]string{ipFamilyIPv4: server.URL})
 
 		_, err := runtime.publicCIDRs(context.Background(), ipFamilyIPv4)
@@ -309,65 +302,58 @@ func TestPublicRangesTimeoutAndSizeLimits(t *testing.T) {
 	})
 }
 
-func TestCIDRDataSourceReadsIntoState(t *testing.T) {
-	tests := []struct {
-		name   string
-		family ipFamily
-		body   string
-		want   []string
-		ds     datasource.DataSource
-	}{
-		{
-			name:   "ipv4",
-			family: ipFamilyIPv4,
-			body:   " 173.245.48.0/20 \n\n198.51.100.0/24\n",
-			want:   []string{"173.245.48.0/20", "198.51.100.0/24"},
-			ds:     NewIPv4CIDRsDataSource(),
-		},
-		{
-			name:   "ipv6",
-			family: ipFamilyIPv6,
-			body:   "2001:db8::/32\n2001:db8:1::/48\n",
-			want:   []string{"2001:db8::/32", "2001:db8:1::/48"},
-			ds:     NewIPv6CIDRsDataSource(),
-		},
+func TestCIDRDataSourceReadsBothFamiliesIntoState(t *testing.T) {
+	var ipv4Requests, ipv6Requests atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v4":
+			ipv4Requests.Add(1)
+			_, _ = w.Write([]byte(" 173.245.48.0/20 \n\n198.51.100.0/24\n"))
+		case "/v6":
+			ipv6Requests.Add(1)
+			_, _ = w.Write([]byte("2001:db8::/32\n2001:db8:1::/48\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	runtime := newProviderRuntime()
+	runtime.publicRanges = testPublicRangesClient(map[ipFamily]string{
+		ipFamilyIPv4: server.URL + "/v4",
+		ipFamilyIPv6: server.URL + "/v6",
+	})
+
+	ds := NewCIDRsDataSource()
+	configureCIDRDataSource(t, ds, runtime)
+
+	first := readCIDRDataSource(t, ds)
+	firstIPv4, firstIPv6 := cidrStateValues(t, first)
+
+	if !reflect.DeepEqual(firstIPv4, []string{"173.245.48.0/20", "198.51.100.0/24"}) {
+		t.Fatalf("ipv4 state = %v", firstIPv4)
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var requests atomic.Int32
+	if !reflect.DeepEqual(firstIPv6, []string{"2001:db8::/32", "2001:db8:1::/48"}) {
+		t.Fatalf("ipv6 state = %v", firstIPv6)
+	}
 
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				requests.Add(1)
-				_, _ = w.Write([]byte(tc.body))
-			}))
-			defer server.Close()
+	second := readCIDRDataSource(t, ds)
+	secondIPv4, secondIPv6 := cidrStateValues(t, second)
 
-			runtime := testRuntime(t, "https://api.example.invalid/", nil)
-			runtime.publicRanges = testPublicRangesClient(map[ipFamily]string{tc.family: server.URL})
+	if !reflect.DeepEqual(secondIPv4, firstIPv4) || !reflect.DeepEqual(secondIPv6, firstIPv6) {
+		t.Fatalf("second read changed state: %v / %v", secondIPv4, secondIPv6)
+	}
 
-			configureCIDRDataSource(t, tc.ds, runtime)
-
-			first := readCIDRDataSource(t, tc.ds)
-			if got := cidrStateValues(t, first); !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("first state = %v, want %v", got, tc.want)
-			}
-
-			second := readCIDRDataSource(t, tc.ds)
-			if got := cidrStateValues(t, second); !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("second state = %v, want %v", got, tc.want)
-			}
-
-			if requests.Load() != 1 {
-				t.Fatalf("requests = %d, want 1", requests.Load())
-			}
-		})
+	if ipv4Requests.Load() != 1 || ipv6Requests.Load() != 1 {
+		t.Fatalf("requests = %d ipv4 / %d ipv6, want 1 / 1", ipv4Requests.Load(), ipv6Requests.Load())
 	}
 }
 
 func TestCIDRDataSourceConfigureValidation(t *testing.T) {
 	t.Run("nil provider data is silently ignored", func(t *testing.T) {
-		ds := NewIPv4CIDRsDataSource()
+		ds := NewCIDRsDataSource()
 		configured := ds.(datasource.DataSourceWithConfigure)
 
 		var resp datasource.ConfigureResponse
@@ -388,7 +374,7 @@ func TestCIDRDataSourceConfigureValidation(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ds := NewIPv4CIDRsDataSource()
+			ds := NewCIDRsDataSource()
 			configured, ok := ds.(datasource.DataSourceWithConfigure)
 			if !ok {
 				t.Fatal("data source does not implement DataSourceWithConfigure")
@@ -412,7 +398,7 @@ func TestCIDRDataSourceConfigureValidation(t *testing.T) {
 }
 
 func TestCIDRDataSourceReadWithoutConfiguration(t *testing.T) {
-	ds := NewIPv4CIDRsDataSource()
+	ds := NewCIDRsDataSource()
 
 	resp := &datasource.ReadResponse{
 		State: tfsdk.State{Schema: dataSourceSchema(t, ds)},
@@ -425,38 +411,62 @@ func TestCIDRDataSourceReadWithoutConfiguration(t *testing.T) {
 	}
 }
 
-func TestCIDRDataSourceReadErrorsAreSafe(t *testing.T) {
+func TestCIDRDataSourceReadErrorsDoNotWritePartialState(t *testing.T) {
 	tests := []struct {
 		name       string
-		status     int
-		body       string
+		ipv4Body   string
+		ipv4Status int
+		ipv6Body   string
+		ipv6Status int
 		wantDetail string
 	}{
-		{name: "empty response", status: http.StatusOK, body: "\n \n", wantDetail: "no CIDR prefixes"},
-		{name: "invalid prefix", status: http.StatusOK, body: "not-a-cidr\n", wantDetail: "line 1"},
-		{name: "wrong family", status: http.StatusOK, body: "2001:db8::/32\n", wantDetail: "not an IPv4"},
 		{
-			name:       "server error",
-			status:     http.StatusForbidden,
-			body:       "response body containing data-source-secret",
+			name:       "ipv4 failure",
+			ipv4Status: http.StatusForbidden,
+			ipv4Body:   "response body containing data-source-secret",
+			ipv6Body:   "2001:db8::/32\n",
+			ipv6Status: http.StatusOK,
 			wantDetail: "status 403",
+		},
+		{
+			name:       "ipv6 failure after ipv4 succeeds",
+			ipv4Body:   "173.245.48.0/20\n",
+			ipv4Status: http.StatusOK,
+			ipv6Status: http.StatusForbidden,
+			ipv6Body:   "response body containing data-source-secret",
+			wantDetail: "status 403",
+		},
+		{
+			name:       "ipv6 invalid prefix after ipv4 succeeds",
+			ipv4Body:   "173.245.48.0/20\n",
+			ipv4Status: http.StatusOK,
+			ipv6Body:   "not-a-cidr\n",
+			ipv6Status: http.StatusOK,
+			wantDetail: "line 1",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(tc.status)
-				_, _ = w.Write([]byte(tc.body))
+			ipv4Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.ipv4Status)
+				_, _ = w.Write([]byte(tc.ipv4Body))
 			}))
-			defer server.Close()
+			defer ipv4Server.Close()
 
-			runtime := testRuntime(t, "https://api.example.invalid/", map[string]string{
-				apiTokenSchemaKey: "data-source-secret",
+			ipv6Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.ipv6Status)
+				_, _ = w.Write([]byte(tc.ipv6Body))
+			}))
+			defer ipv6Server.Close()
+
+			runtime := newProviderRuntime()
+			runtime.publicRanges = testPublicRangesClient(map[ipFamily]string{
+				ipFamilyIPv4: ipv4Server.URL,
+				ipFamilyIPv6: ipv6Server.URL,
 			})
-			runtime.publicRanges = testPublicRangesClient(map[ipFamily]string{ipFamilyIPv4: server.URL})
 
-			ds := NewIPv4CIDRsDataSource()
+			ds := NewCIDRsDataSource()
 			configureCIDRDataSource(t, ds, runtime)
 
 			resp := readCIDRDataSource(t, ds)
@@ -469,9 +479,18 @@ func TestCIDRDataSourceReadErrorsAreSafe(t *testing.T) {
 				t.Fatalf("diagnostic = %q, want it to contain %q", detail, tc.wantDetail)
 			}
 
-			for _, forbidden := range []string{"data-source-secret", tc.body, "Forbidden"} {
-				if forbidden != "" && strings.Contains(detail, forbidden) {
+			for _, forbidden := range []string{"data-source-secret", "Forbidden"} {
+				if strings.Contains(detail, forbidden) {
 					t.Fatalf("diagnostic leaked %q: %q", forbidden, detail)
+				}
+			}
+
+			// A failed read must not write any state. If the state was
+			// touched at all, both address families must still be null.
+			if !resp.State.Raw.IsNull() {
+				model := cidrStateModel(t, resp)
+				if !model.IPv4.IsNull() || !model.IPv6.IsNull() {
+					t.Fatalf("failed read wrote partial state: ipv4=%v ipv6=%v", model.IPv4, model.IPv6)
 				}
 			}
 		})
@@ -479,7 +498,6 @@ func TestCIDRDataSourceReadErrorsAreSafe(t *testing.T) {
 }
 
 func TestCIDRFunctionsRedactHTTPErrors(t *testing.T) {
-	const secret = "function-secret-token"
 	const body = "response body containing function-secret-token"
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -488,9 +506,9 @@ func TestCIDRFunctionsRedactHTTPErrors(t *testing.T) {
 	}))
 	defer server.Close()
 
-	runtime := testRuntime(t, "https://api.example.invalid/", map[string]string{apiTokenSchemaKey: secret})
+	runtime := newProviderRuntime()
 	runtime.publicRanges = testPublicRangesClient(map[ipFamily]string{ipFamilyIPv4: server.URL})
-	state := stateWithRuntime(t, runtime)
+	state := stateWithPublicCIDRRuntime(runtime)
 
 	resp := runCIDRFunction(t, NewIPv4CIDRsFunction(state))
 	if resp.Error == nil {
@@ -501,7 +519,7 @@ func TestCIDRFunctionsRedactHTTPErrors(t *testing.T) {
 		t.Fatalf("expected a provider function error, got argument %d", *resp.Error.FunctionArgument)
 	}
 
-	for _, forbidden := range []string{secret, body, "Forbidden"} {
+	for _, forbidden := range []string{body, "Forbidden"} {
 		if strings.Contains(resp.Error.Text, forbidden) {
 			t.Fatalf("function error leaked %q: %q", forbidden, resp.Error.Text)
 		}
@@ -527,7 +545,7 @@ func TestPublicRangesCacheByFamily(t *testing.T) {
 	}))
 	defer ipv6Server.Close()
 
-	runtime := testRuntime(t, "https://api.example.invalid/", nil)
+	runtime := newProviderRuntime()
 	runtime.publicRanges = testPublicRangesClient(map[ipFamily]string{
 		ipFamilyIPv4: ipv4Server.URL,
 		ipFamilyIPv6: ipv6Server.URL,
@@ -563,7 +581,7 @@ func TestPublicRangesFailureIsNotCached(t *testing.T) {
 	}))
 	defer server.Close()
 
-	runtime := testRuntime(t, "https://api.example.invalid/", nil)
+	runtime := newProviderRuntime()
 	runtime.publicRanges = testPublicRangesClient(map[ipFamily]string{ipFamilyIPv4: server.URL})
 
 	if _, err := runtime.publicCIDRs(context.Background(), ipFamilyIPv4); err == nil {
@@ -593,7 +611,7 @@ func TestPublicRangesReturnSliceCopies(t *testing.T) {
 	}))
 	defer server.Close()
 
-	runtime := testRuntime(t, "https://api.example.invalid/", nil)
+	runtime := newProviderRuntime()
 	runtime.publicRanges = testPublicRangesClient(map[ipFamily]string{ipFamilyIPv4: server.URL})
 
 	first, err := runtime.publicCIDRs(context.Background(), ipFamilyIPv4)
@@ -637,7 +655,7 @@ func TestPublicRangesSingleflight(t *testing.T) {
 	}))
 	defer server.Close()
 
-	runtime := testRuntime(t, "https://api.example.invalid/", nil)
+	runtime := newProviderRuntime()
 	runtime.publicRanges = testPublicRangesClient(map[ipFamily]string{ipFamilyIPv4: server.URL})
 
 	results := make([][]string, callers)
@@ -698,10 +716,10 @@ func TestPublicRangesRuntimeIsolation(t *testing.T) {
 	}))
 	defer secondServer.Close()
 
-	first := testRuntime(t, "https://api.example.invalid/", nil)
+	first := newProviderRuntime()
 	first.publicRanges = testPublicRangesClient(map[ipFamily]string{ipFamilyIPv4: firstServer.URL})
 
-	second := testRuntime(t, "https://api.example.invalid/", nil)
+	second := newProviderRuntime()
 	second.publicRanges = testPublicRangesClient(map[ipFamily]string{ipFamilyIPv4: secondServer.URL})
 
 	firstPrefixes, err := first.publicCIDRs(context.Background(), ipFamilyIPv4)
@@ -726,6 +744,13 @@ func testPublicRangesClient(endpoints map[ipFamily]string) *publicRangesClient {
 		httpClient: newPublicRangesHTTPClient(),
 		timeout:    2 * time.Second,
 	}
+}
+
+func stateWithPublicCIDRRuntime(runtime *providerRuntime) *providerState {
+	state := newProviderState()
+	state.setRuntime(runtime)
+
+	return state
 }
 
 func runCIDRFunction(t *testing.T, f function.Function) *function.RunResponse {
@@ -799,8 +824,13 @@ func configureCIDRDataSource(t *testing.T, ds datasource.DataSource, runtime *pr
 func readCIDRDataSource(t *testing.T, ds datasource.DataSource) *datasource.ReadResponse {
 	t.Helper()
 
+	schema := dataSourceSchema(t, ds)
+
 	resp := &datasource.ReadResponse{
-		State: tfsdk.State{Schema: dataSourceSchema(t, ds)},
+		State: tfsdk.State{
+			Schema: schema,
+			Raw:    tftypes.NewValue(schema.Type().TerraformType(context.Background()), nil),
+		},
 	}
 
 	ds.Read(context.Background(), datasource.ReadRequest{}, resp)
@@ -808,27 +838,41 @@ func readCIDRDataSource(t *testing.T, ds datasource.DataSource) *datasource.Read
 	return resp
 }
 
-func cidrStateValues(t *testing.T, resp *datasource.ReadResponse) []string {
+func cidrStateModel(t *testing.T, resp *datasource.ReadResponse) cidrsDataSourceModel {
 	t.Helper()
-
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("read diagnostics: %v", resp.Diagnostics.Errors())
-	}
 
 	var model cidrsDataSourceModel
 	if diags := resp.State.Get(context.Background(), &model); diags.HasError() {
 		t.Fatalf("state diagnostics: %v", diags.Errors())
 	}
 
-	if model.CIDRs.IsNull() || model.CIDRs.IsUnknown() {
-		t.Fatalf("cidrs state = %v, want a known list", model.CIDRs)
+	return model
+}
+
+func cidrStateValues(t *testing.T, resp *datasource.ReadResponse) ([]string, []string) {
+	t.Helper()
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("read diagnostics: %v", resp.Diagnostics.Errors())
 	}
 
-	values := make([]string, 0, len(model.CIDRs.Elements()))
-	for _, element := range model.CIDRs.Elements() {
+	model := cidrStateModel(t, resp)
+
+	return listStrings(t, model.IPv4, "ipv4"), listStrings(t, model.IPv6, "ipv6")
+}
+
+func listStrings(t *testing.T, list types.List, name string) []string {
+	t.Helper()
+
+	if list.IsNull() || list.IsUnknown() {
+		t.Fatalf("%s state = %v, want a known list", name, list)
+	}
+
+	values := make([]string, 0, len(list.Elements()))
+	for _, element := range list.Elements() {
 		value, ok := element.(types.String)
 		if !ok {
-			t.Fatalf("state element type = %T", element)
+			t.Fatalf("%s state element type = %T", name, element)
 		}
 
 		values = append(values, value.ValueString())

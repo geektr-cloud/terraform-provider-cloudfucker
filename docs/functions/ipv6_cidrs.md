@@ -8,7 +8,7 @@ description: |-
 
 # function: ipv6_cidrs
 
-Reads `https://www.cloudflare.com/ips-v6` and returns the published Cloudflare IPv6 CIDR ranges as a `list(string)` in server order. The request uses no Cloudflare API credentials and is not affected by the provider `base_url` setting.
+Reads `https://www.cloudflare.com/ips-v6` and returns the published Cloudflare IPv6 CIDR ranges as a `list(string)` in server order.
 
 Blank lines are ignored. Every non-blank line must be a valid IPv6 CIDR prefix; an empty response, a malformed prefix or a prefix from the other address family is an error.
 

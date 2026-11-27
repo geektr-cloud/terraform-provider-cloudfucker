@@ -8,7 +8,7 @@ description: |-
 
 # function: ipv4_cidrs
 
-Reads `https://www.cloudflare.com/ips-v4` and returns the published Cloudflare IPv4 CIDR ranges as a `list(string)` in server order. The request uses no Cloudflare API credentials and is not affected by the provider `base_url` setting.
+Reads `https://www.cloudflare.com/ips-v4` and returns the published Cloudflare IPv4 CIDR ranges as a `list(string)` in server order.
 
 Blank lines are ignored. Every non-blank line must be a valid IPv4 CIDR prefix; an empty response, a malformed prefix or a prefix from the other address family is an error.
 

@@ -48,8 +48,7 @@ func (f *cidrsFunction) Definition(_ context.Context, _ function.DefinitionReque
 		Summary:     "Return the current Cloudflare public " + description + " CIDR ranges.",
 		Description: "Reads the public Cloudflare " + description + " CIDR list and returns every prefix in server order.",
 		MarkdownDescription: "Reads `" + endpoint + "` and returns the published Cloudflare " + description +
-			" CIDR ranges as a `list(string)` in server order. The request uses no Cloudflare API credentials " +
-			"and is not affected by the provider `base_url` setting.\n\n" +
+			" CIDR ranges as a `list(string)` in server order.\n\n" +
 			"Blank lines are ignored. Every non-blank line must be a valid " + description + " CIDR prefix; " +
 			"an empty response, a malformed prefix or a prefix from the other address family is an error.",
 		Parameters: []function.Parameter{},
@@ -60,14 +59,7 @@ func (f *cidrsFunction) Definition(_ context.Context, _ function.DefinitionReque
 }
 
 func (f *cidrsFunction) Run(ctx context.Context, _ function.RunRequest, resp *function.RunResponse) {
-	runtime, err := f.state.getRuntime(ctx)
-	if err != nil {
-		resp.Error = function.NewFuncError(
-			"Unable to initialize the Cloudflare provider runtime: " + err.Error(),
-		)
-
-		return
-	}
+	runtime := f.state.getRuntime()
 
 	prefixes, err := runtime.publicCIDRs(ctx, f.family)
 	if err != nil {

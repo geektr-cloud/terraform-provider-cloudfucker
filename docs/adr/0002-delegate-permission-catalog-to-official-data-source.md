@@ -1,0 +1,5 @@
+# Delegate permission catalog fetching to the official data source
+
+Cloudfucker has no provider configuration, credentials or Cloudflare API client. Reading a permission group catalog requires a Cloudflare account or user token, so Cloudfucker accepts the whole catalog data source object instead of fetching it itself. The official `cloudflare` provider's `cloudflare_api_token_permission_groups_list` and `cloudflare_account_api_token_permission_groups_list` data sources own credentials and network access; the `permission_groups` function only reads the object's `result` collection (list, set or tuple).
+
+This keeps one credential and API path for Cloudflare, avoids duplicating authentication, base URL and error handling in this provider, and lets the same pure function serve both user and account token resources. The cost is that `permission_groups` cannot run without a catalog object, and its result may be unknown during `validate` until the official data source has read the catalog; Cloudfucker propagates that unknown instead of failing or fabricating IDs.
